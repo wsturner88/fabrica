@@ -271,6 +271,16 @@ class Routes(unittest.TestCase):
         rows = {p["name"]: p for p in CLIENT.get("/api/printers", headers=self.h).json()["printers"]}
         self.assertEqual(rows["Far"]["camera_link"], "remote")
 
+    def test_a_remote_screen_that_has_the_picture_gets_nothing_newer(self):
+        r = self.get("Far")
+        taken = r.headers["X-Picture-Time"]
+        r2 = self.get("Far", "?since=" + taken)
+        self.assertEqual(r2.status_code, 204)
+        self.assertEqual(r2.content, b"")
+        self.assertEqual(r2.headers["X-Picture-Time"], taken)
+        self.assertEqual(self.get("Far", "?since=" + str(int(taken) - 1)).status_code, 200)     # older than the kept one: send it
+        self.assertEqual(self.get("Far", "?since=junk").status_code, 200)
+
     def test_the_setting_exists_with_ten_minutes(self):
         self.assertEqual(server.SETTINGS.get("camera.remote_idle_min"), 10)
         self.assertEqual(server._remote_idle_seconds(), 600.0)
@@ -281,6 +291,27 @@ class Dashboard(unittest.TestCase):
         self.assertIn("function psLinkCard", HTML)
         self.assertIn("values.camera_link =", HTML)
         self.assertIn("all.push('camera_link')", HTML)
+
+    def test_a_remote_screen_fetches_seldom_and_only_newer_pictures(self):
+        self.assertIn("function screenAuto", HTML)
+        self.assertIn("'&since=' + Math.floor(T.picAt / 1000)", HTML)
+        self.assertIn("if(r.status === 204)", HTML)
+        self.assertIn('data-act="screenToggle"', HTML)
+        self.assertIn("SCREEN_REMOTE ? camEvery(it)", HTML)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_the_automatic_rule_by_address(self):
+        import json
+        import re
+        import subprocess
+        fn = re.search(r"function screenAuto\(\)\{.*?\n\}", HTML, re.S).group(0)
+        cases = {"100.101.102.103": True, "100.64.0.1": True, "hub-box": True, "hub-box.tail0000.ts.net": True,
+                 "100.128.0.1": False, "192.168.1.20": False, "hub.local": False, "localhost": False, "::1": False}
+        js = fn + "\nconst out = {};\nfor (const h of " + json.dumps(list(cases)) + ") { globalThis.location = {hostname: h}; out[h] = screenAuto(); }\n" \
+             "console.log(JSON.stringify(out));"
+        got = json.loads(subprocess.run(["node", "-e", "var location; " + js.replace("globalThis.location", "location")],
+                                        capture_output=True, text=True, timeout=20).stdout)
+        self.assertEqual(got, cases)
 
     def test_pictures_carry_their_time_and_the_printer_screen_asks_fresh(self):
         self.assertIn("X-Picture-Time", HTML)

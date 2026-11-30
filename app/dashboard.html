@@ -633,6 +633,7 @@ if(L5){ document.documentElement.classList.add('lay-5in'); if(L5T === 'bridge') 
     <button data-ctl data-act="moreGo" data-go="backups">Backups</button>
     <button data-ctl data-act="moreGo" data-go="settings">Settings</button>
     <button id="more-signout" hidden data-act="moreGo" data-go="signout">Sign out</button>
+    <button id="more-screen" data-act="screenToggle" aria-describedby="more-screen-why">This screen: Local</button><div class="moreview" id="more-screen-why"></div><!-- Remote screen: pictures come over a slow link, fetched seldom -->
     <div class="moreview" id="more-viewnow" aria-live="polite"></div><!-- desktop / 10-inch touch: which view this is and why -->
     <button class="moreview" data-act="viewOpen">Switch view &#9656;</button>
     <button class="moreclose" data-act="moreClose">Close</button>
@@ -9581,6 +9582,33 @@ const CAM_ORI = {};
 const camFlip = o => (o && (o.flip_h || o.flip_v)) ? `scale(${o.flip_h ? -1 : 1},${o.flip_v ? -1 : 1})` : '';
 const PAUSED_TXT = 'Camera paused — tap to resume';
 
+// ---- Remote screen (owner decision 2026-11-30): a screen at another site (the home wall screen reaches the Hub over Tailscale) pays
+// for every picture twice - camera to Hub, Hub to screen. On a Remote screen the fleet cards fetch a printing printer's picture every
+// minute and an idle one's every `camera.remote_idle_min` minutes, and send ?since=<picture time> so the Hub answers 204 (nothing
+// newer) instead of the same picture again. Automatic: a Tailscale address (100.64-127.x.x, *.ts.net, a bare MagicDNS name) = Remote;
+// More > "This screen" sets it by hand, remembered in this browser (also ?screen=remote / ?screen=local in the address).
+const SCREEN_KEY = 'fabrica.screen', REMOTE_BUSY_MS = 60000;
+function screenAuto(){
+  const h = String(location.hostname || '');
+  return /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(h) || /\.ts\.net$/i.test(h) || (!!h && h.indexOf('.') < 0 && h.indexOf(':') < 0 && h !== 'localhost');
+}
+function screenStored(){ try{ const v = localStorage.getItem(SCREEN_KEY); return v === 'remote' || v === 'local' ? v : ''; }catch(e){ return ''; } }
+(function(){ try{ const q = new URLSearchParams(location.search).get('screen'); if(q === 'remote' || q === 'local') localStorage.setItem(SCREEN_KEY, q); }catch(e){} })();
+let SCREEN_REMOTE = screenStored() ? screenStored() === 'remote' : screenAuto();
+function screenLabel(){
+  const b = $('more-screen'), w = $('more-screen-why'); if(!b || !w) return;
+  b.textContent = 'This screen: ' + (SCREEN_REMOTE ? 'Remote' : 'Local') + (screenStored() ? '' : ' (automatic)');
+  w.textContent = SCREEN_REMOTE ? 'Pictures: printing every minute, idle every ' + (PREFS.remote_idle_min || 10) + ' min. Tap for Local.'
+                                : 'Pictures every ' + Math.round(CAM_REFRESH_MS / 1000) + ' s. Tap for Remote (a screen at another site).';
+}
+function screenSet(remote){
+  SCREEN_REMOTE = !!remote;
+  try{ localStorage.setItem(SCREEN_KEY, SCREEN_REMOTE ? 'remote' : 'local'); }catch(e){}
+  screenLabel();
+  const now = Date.now(); Object.values(FC.items).forEach(it => { it.due = now; });
+}
+function camEvery(it){ return !SCREEN_REMOTE ? CAM_REFRESH_MS : (it.busy ? REMOTE_BUSY_MS : Math.max(1, PREFS.remote_idle_min || 10) * 60000); }
+
 // Load one still off-screen, then swap it into T.img: never a blank or broken frame.
 // T = {name, img, note, stat, token, shown}
 // Read with fetch (not a bare <img>) so the Hub's X-Picture-Time says when the picture was really taken: a Remote printer that is idle
@@ -9610,8 +9638,10 @@ function camLoad(T){
     if(!T.shown){ T.note.style.display = ''; T.note.textContent = 'No picture available yet.'; }
   };
   const guard = T.guard = setTimeout(()=>{ try{ pre.abort(); }catch(e){} failed(); }, 15000);
-  fetch(camUrl('snapshot', T.name) + '?t=' + Date.now() + (T === PT ? '&fresh=1' : ''), {cache:'no-store', credentials:'same-origin', signal:pre.signal})
+  fetch(camUrl('snapshot', T.name) + '?t=' + Date.now() + (T === PT ? '&fresh=1' : '') + (SCREEN_REMOTE && T !== PT && T.shown && T.picAt ? '&since=' + Math.floor(T.picAt / 1000) : ''),
+        {cache:'no-store', credentials:'same-origin', signal:pre.signal})
     .then(async r => {
+      if(r.status === 204){ over = true; clearTimeout(guard); settle(true); return; }     // Remote screen: the Hub has nothing newer than the picture shown
       if(!r.ok){ let j = null; try{ j = await r.json(); }catch(e){} throw {why: j && j.error}; }
       const at = (Number(r.headers.get('X-Picture-Time')) || 0) * 1000, blob = await r.blob();
       if(!blob.size) throw {};
@@ -9623,7 +9653,7 @@ function camLoad(T){
         const old = T.objUrl; T.objUrl = url;
         T.img.src = url; T.img.classList.add('has');
         if(old) setTimeout(() => URL.revokeObjectURL(old), 2000);
-        T.note.style.display = 'none'; T.shown = true;
+        T.note.style.display = 'none'; T.shown = true; T.picAt = at;
         const when = new Date(at > 0 ? Math.min(at, Date.now()) : Date.now()), old60 = at > 0 && Date.now() - at > 60000;
         const hm = when.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}), hms = when.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', second:'2-digit'});
         T.stat.textContent = T === PT ? (old60 ? 'Picture from ' + hms : 'Updated ' + clockNow())
@@ -9786,6 +9816,8 @@ function fcAttach(data){
     {
       let it = FC.items[p.printer];
       if(!it){ it = FC.items[p.printer] = fcMake(p.printer); it.due = Date.now() + i * FC_STAGGER_MS; }
+      const busy = ['RUNNING', 'PREPARE', 'PAUSE'].includes(p.state);
+      if(it.busy !== busy){ if(it.busy !== undefined) it.due = Math.min(it.due, Date.now()); it.busy = busy; }     // a print starts / ends: a new picture now, then its new pace
       CAM_ORI[p.printer] = p.camera_orientation; it.img.style.transform = camFlip(p.camera_orientation);
       slot.appendChild(it.el);
       if(CAM.paused) it.stat.textContent = PAUSED_TXT;
@@ -9808,7 +9840,7 @@ function fcTick(){
   if(camIdleCheck() || !fcWanted()) return;
   const now = Date.now();
   Object.values(FC.items).forEach(it => {
-    if(it.el.isConnected && now >= it.due){ it.due = now + CAM_REFRESH_MS * Math.min(12, Math.pow(2, it.fails || 0)); camLoad(it); }
+    if(it.el.isConnected && now >= it.due){ it.due = now + (SCREEN_REMOTE ? camEvery(it) * Math.min(2, Math.pow(2, it.fails || 0)) : CAM_REFRESH_MS * Math.min(12, Math.pow(2, it.fails || 0))); camLoad(it); }
   });
 }
 
@@ -9912,6 +9944,7 @@ function viewOpen(){
 }
 function moreOpen(){
   $('more-viewnow').textContent = 'View: ' + fvLabel();
+  screenLabel();
   const so = $('signout-btn'); $('more-signout').hidden = !so || so.hidden;
   $('moresheet').classList.add('on'); $('morebtn').setAttribute('aria-expanded', 'true');
   const first = $('moresheet').querySelector('.morebox button:not([hidden])'); if(first) first.focus();
@@ -9975,6 +10008,7 @@ const ACT = {
   moreOpen:  () => moreOpen(),
   moreClose: () => moreClose(),
   moreGo:    b => moreGo(b.dataset.go),
+  screenToggle: () => screenSet(!SCREEN_REMOTE),
   connectRestart: b => { if(!HUB.down) doConnect(b.dataset.name, true); },   // the second, explicit tap: only after the Hub asked "Restart Klipper?"
   connectPrinter: b => { if(!HUB.down) doConnect(b.dataset.name); },   // the NOT CONNECTED chip: an explicit tap, never automatic
   // a wall screen's file TILE (grid) opens the start pop-up at once - picture, time, material and grams are inside it, so there is no detail sheet in between. A file that is

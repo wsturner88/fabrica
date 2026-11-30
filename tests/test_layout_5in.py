@@ -413,7 +413,7 @@ class FiveInBrowserTests(unittest.TestCase):
                 self.assertGreaterEqual(b["w"], 44, b)
         self.assertTrue(R["more"]["on"])
         self.assertEqual(R["more"]["expanded"], "true")
-        self.assertEqual([b["t"] for b in R["more"]["buttons"]], ["Printers", "Library", "History", "Analytics", "Reload", "Backups", "Settings", "Close"])
+        self.assertEqual([b["t"] for b in R["more"]["buttons"]], ["Printers", "Library", "History", "Analytics", "Reload", "Backups", "Settings", "This screen: Local (automatic)", "Close"])
         for b in R["more"]["buttons"]:
             self.assertGreaterEqual(b["h"], 44)
             self.assertTrue(b["inside"], b)

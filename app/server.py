@@ -4638,8 +4638,13 @@ async def _api_snapshot(request: Request):
         why = getattr(prn.camera(), "last_error", None)
         return JSONResponse({"error": why or "camera unavailable — no frame received"}, status_code=503,
                             headers={"Cache-Control": "no-store"})
+    taken = str(int(got[1] or 0))
+    since = request.query_params.get("since", "")
+    if since.isdigit() and int(got[1] or 0) <= int(since):
+        # a Remote screen already has this picture (?since=<its X-Picture-Time>): say "nothing newer" instead of sending it again
+        return Response(status_code=204, headers={"Cache-Control": "no-store", "X-Picture-Time": taken})
     return Response(got[0], media_type="image/jpeg",
-                    headers={"Cache-Control": "no-store", "X-Picture-Time": str(int(got[1] or 0))})     # when the picture was taken (epoch s)
+                    headers={"Cache-Control": "no-store", "X-Picture-Time": taken})     # when the picture was taken (epoch s)
 
 
 @mcp.custom_route("/api/printer/{name}/stream", methods=["GET"])
