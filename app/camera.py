@@ -37,6 +37,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -51,6 +52,18 @@ FRESH_SECONDS = 10.0                   # a cached frame older than this is "stal
 STALL_SECONDS = 15.0                   # no bytes at all for this long = dead link
 BACKOFF_MIN, BACKOFF_MAX = 1.0, 30.0
 POLL_INTERVAL = 1.5                    # OctoPrint webcam: seconds between snapshot fetches
+
+
+def sub_stream_url(url: str) -> str:
+    """The camera's small second stream when it publishes one the usual way (Tapo / Reolink / many others:
+    .../stream1 is the full picture, .../stream2 the small one). Any other address is returned unchanged.
+    Used for printers marked Remote, where every byte crosses a slow or metered link."""
+    if not isinstance(url, str) or not url.lower().startswith(("rtsp://", "rtsps://")):
+        return url
+    parts = urllib.parse.urlsplit(url)
+    if not parts.path.endswith("/stream1"):
+        return url
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path[:-len("stream1")] + "stream2"))
 
 
 def build_auth_packet(access_code: str) -> bytes:
@@ -80,6 +93,9 @@ class _SharedReader:
         self._frame = None          # latest JPEG bytes
         self._frame_ts = 0.0        # wall-clock time it arrived
         self._seq = 0               # increments with every frame
+        self._still = None          # the last picture, kept after the reader closes (Remote printers: served while idle)
+        self._still_ts = 0.0
+        self.prefer_sub_stream = False   # Remote printer: read the camera's small stream where it has one (next session)
         self.connections_opened = 0  # diagnostics / tests
         self.connected = False
         self.last_error = None       # plain-language reason the camera has no picture (never holds credentials)
@@ -87,15 +103,24 @@ class _SharedReader:
     # ---- demand ---------------------------------------------------------
 
     def touch(self):
-        """Register demand for frames; start the reader thread if it isn't running."""
+        """Register demand for frames; start the reader thread if it isn't running. Returns the demand's time stamp
+        (for release())."""
         with self._lock:
-            self._last_demand = time.monotonic()
+            self._last_demand = now = time.monotonic()
             if self._stopped:
-                return
+                return now
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._run, name=f"camera-{self.label}", daemon=True)
                 self._thread.start()
+            return now
+
+    def release(self, since):
+        """Withdraw the demand registered at `since` (a touch() stamp) unless somebody asked after it or is watching:
+        the reader then closes within about a second instead of after idle_timeout. One picture, then quiet."""
+        with self._lock:
+            if self._viewers == 0 and self._last_demand <= since:
+                self._last_demand = time.monotonic() - self.idle_timeout - 1.0
 
     def add_viewer(self):
         """A long-lived consumer (MJPEG stream) is attached; counts as demand."""
@@ -156,6 +181,38 @@ class _SharedReader:
                 return None
             await asyncio.sleep(0.05)
 
+    async def aget_frame_once(self, timeout=8.0):
+        """One fresh picture, then the camera closes again at once (unless somebody else is using it)."""
+        got = self.fresh_frame()
+        if got:
+            return got
+        since = self.touch()
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                got = self.fresh_frame()
+                if got or time.monotonic() >= deadline:
+                    return got
+                await asyncio.sleep(0.05)
+        finally:
+            self.release(since)
+
+    def kept_still(self):
+        """(jpeg, ts) of the last picture ever taken (it outlives the reader), or None."""
+        with self._lock:
+            return (self._still, self._still_ts) if self._still is not None else None
+
+    async def astill(self, max_age, timeout=8.0):
+        """A picture at most `max_age` seconds old. The camera is opened only when the kept one is older, and closed
+        again right after (aget_frame_once). An open camera (a live viewer, the spaghetti watch) is used as it is."""
+        got = self.fresh_frame()
+        if got:
+            return got
+        kept = self.kept_still()
+        if kept and time.time() - kept[1] <= max_age:
+            return kept
+        return await self.aget_frame_once(timeout) or None
+
     # ---- reader thread --------------------------------------------------
 
     def _run(self):
@@ -199,6 +256,7 @@ class _SharedReader:
     def _store_frame(self, jpeg: bytes):
         with self._lock:
             self._frame, self._frame_ts = jpeg, time.time()
+            self._still, self._still_ts = self._frame, self._frame_ts
             self._seq += 1
         self.last_error = None
 
@@ -536,7 +594,7 @@ class RtspCameraStream(_SharedReader):
             self._kill(proc)
 
     def _cmd(self, exe):
-        return _ffmpeg_cmd(exe, self._url)
+        return _ffmpeg_cmd(exe, sub_stream_url(self._url) if self.prefer_sub_stream else self._url)
 
     @staticmethod
     def _kill(proc):
@@ -613,6 +671,103 @@ def check_camera(url, timeout=8.0):
         return False, _ffmpeg_reason(redact_text(r.stderr.decode("utf-8", "replace"), url), url)
     except Exception as e:
         return False, redact_text(e, url)
+
+
+# ---------------------------------------------------------------- "Test camera" (the Add / Edit printer form)
+# One frame, in plain words, with the reason as a code the form can show. Nothing here returns or logs the
+# login: messages use plain_url() and every free text goes through redact_text().
+
+TEST_SCHEMES = ("rtsp", "rtsps", "http", "https")
+MAX_PREVIEW_BYTES = 3 * 1024 * 1024
+TEST_MESSAGES = {
+    "no_ffmpeg": "RTSP needs the full Hub image (it includes ffmpeg). This Hub does not have it, so it cannot read an rtsp:// address.",
+    "wrong_login": "Wrong login: the camera refused the user name or password.",
+    "unreachable": "Nothing answered at that address. Check the camera's IP address and port, and that it is switched on.",
+    "no_picture": "Camera answered but sent no picture.",
+    "not_found": "The camera answered, but nothing is at that path. Check the end of the address.",
+    "too_big": "The camera's picture is too large to preview.",
+}
+
+
+class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """A snapshot URL may redirect, but only to http(s) - never to ftp: or file: - and a login in the
+    original address is never carried to a different host."""
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new.scheme.lower() not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to a non-http address refused", headers, fp)
+        nr = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nr is not None and (new.hostname, new.port) != (old.hostname, old.port):
+            nr.headers.pop("Authorization", None)
+            nr.unredirected_hdrs.pop("Authorization", None)
+        return nr
+
+
+def _failure(code, url, detail=""):
+    return {"ok": False, "reason": code, "message": TEST_MESSAGES[code], "where": plain_url(url), "jpeg": None}
+
+
+def _grab_http(url, timeout):
+    req = urllib.request.Request(plain_url(url), headers={"User-Agent": "fabrica-camera", **_basic_header(url)})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HttpOnlyRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(MAX_PREVIEW_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        e.close()
+        return _failure("wrong_login" if e.code in (401, 403) else "not_found" if e.code in (404, 410) else "no_picture", url)
+    except Exception:
+        return _failure("unreachable", url)
+    if len(data) > MAX_PREVIEW_BYTES:
+        return _failure("too_big", url)
+    if data[:2] != b"\xff\xd8":
+        return _failure("no_picture", url)
+    return {"ok": True, "reason": "ok", "message": "Camera picture received.", "where": plain_url(url), "jpeg": data}
+
+
+_UNREACHABLE_WORDS = ("connection refused", "timed out", "network is unreachable", "no route to host", "host is down",
+                      "name or service not known", "failed to resolve", "could not resolve", "temporary failure in name",
+                      "nodename nor servname", "connection reset")
+
+
+def _ffmpeg_failure(stderr_text, url):
+    low = (stderr_text or "").lower()
+    if "401" in low or "unauthorized" in low or "authorization" in low or "forbidden" in low or "403" in low:
+        return _failure("wrong_login", url)
+    if any(w in low for w in _UNREACHABLE_WORDS):
+        return _failure("unreachable", url)
+    if "404" in low or "not found" in low:
+        return _failure("not_found", url)
+    return _failure("no_picture", url)
+
+
+def grab_frame(url, timeout=8.0):
+    """Fetch ONE frame from a camera address. -> {ok, reason, message, where, jpeg}. `reason` is one of
+    ok | no_ffmpeg | wrong_login | unreachable | no_picture | not_found | too_big. Never raises, and nothing in
+    the answer carries the login (`where` is the address without it)."""
+    try:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme not in TEST_SCHEMES:
+            return _failure("no_picture", url)
+        if scheme in ("http", "https"):
+            return _grab_http(url, timeout)
+        exe = find_ffmpeg()
+        if not exe:
+            return _failure("no_ffmpeg", url)
+        try:
+            r = subprocess.run(_ffmpeg_cmd(exe, url, one_frame=True), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return _failure("unreachable", url)
+        if r.stdout[:2] == b"\xff\xd8":
+            if len(r.stdout) > MAX_PREVIEW_BYTES:
+                return _failure("too_big", url)
+            return {"ok": True, "reason": "ok", "message": "Camera picture received.", "where": plain_url(url), "jpeg": r.stdout}
+        return _ffmpeg_failure(redact_text(r.stderr.decode("utf-8", "replace"), url), url)
+    except Exception:
+        return _failure("no_picture", url)
 
 
 class CameraOverrideMixin:

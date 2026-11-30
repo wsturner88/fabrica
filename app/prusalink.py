@@ -45,7 +45,7 @@ import urllib.request
 import http.client
 
 from bambu import (PrinterError, PrinterBusy, make_opener, is_redirect, REDIRECT_MSG, strip_userinfo, scrub_text,
-                   _require_idle_for_delete, read_capped, FILE_MAX_BYTES)   # read_capped, FILE_MAX_BYTES: rename
+                   _require_idle_for_delete, _require_can_receive, read_capped, FILE_MAX_BYTES)   # read_capped, FILE_MAX_BYTES: rename
 import controls as _controls
 from controls import ControlUnsupported
 from camera import PollingCameraStream, _Done
@@ -327,7 +327,9 @@ class PrusaLinkPrinter:
                 if e.code in (401, 403):
                     raise PrinterError("PrusaLink rejected the credentials (HTTP %d) — check the "
                                        "password." % e.code) from e
-                raise PrinterError(f"PrusaLink refused to {what} ({_http_msg(e)}).") from e
+                err = PrinterError(f"PrusaLink refused to {what} ({_http_msg(e)}).")
+                err.status = e.code
+                raise err from e
             finally:
                 e.close()
         except (urllib.error.URLError, socket.timeout, OSError, http.client.HTTPException) as e:
@@ -671,6 +673,39 @@ class PrusaLinkPrinter:
         self.remember_details(name, rev, out)
         return out
 
+    def file_facts(self, job, timeout=5):
+        """The slicer facts of the file that is printing NOW, asked from the printer (print start; read-only).
+        `job` is the job name the snapshot shows (display name without the ending). One GET /api/v1/job: its `file`
+        object carries `meta` on most firmware; when it has no weight / length, one GET of that file's details is
+        added. Returns a files()-shaped dict ({name, display_name, print_seconds, filament_mm, weight_g, filament_type,
+        materials, ...}) or {} when the printer is not printing that file / knows nothing. Raises PrinterError on a
+        network problem (the caller catches it)."""
+        j = self._get_json("/api/v1/job", timeout=timeout, what="read the current job") or {}
+        f = j.get("file") if isinstance(j, dict) else None
+        if not isinstance(f, dict):
+            return {}
+        long_name = f.get("display_name") or f.get("name") or ""
+        if _strip_ext(long_name).strip().lower() != _strip_ext(str(job or "")).strip().lower():
+            return {}
+        facts = {**self._facts_from_name(long_name), **self._facts_from_meta(f.get("meta"), long_name)}
+        if facts.get("weight_g") is None and facts.get("filament_mm") is None:
+            folder = str(f.get("path") or "").strip("/")
+            rel = folder + "/" + (f.get("name") or "") if f.get("name") else ""
+            storage = "/" + self.storage
+            if rel.startswith(self.storage + "/"):
+                rel = rel[len(self.storage) + 1:]
+            elif (("/" + rel).startswith(storage + "/")):
+                rel = rel[len(storage):].lstrip("/")
+            if rel:
+                data = self._get_json(self._file_path(rel), timeout=timeout, what="read the file details")
+                if isinstance(data, dict):
+                    facts.update(self._facts_from_meta(data.get("meta"), long_name))
+        secs = facts.get("print_seconds")
+        return {"name": long_name, "display_name": long_name, "print_seconds": secs,
+                "filament_mm": facts.get("filament_mm"), "weight_g": facts.get("weight_g"),
+                "filament_type": facts.get("filament_type"), "materials": list(facts.get("materials") or []),
+                "nozzle_mm": facts.get("nozzle_mm"), "layer_mm": facts.get("layer_mm")}
+
     def thumbnail_png(self, name, ref=None, max_bytes=4 * 1024 * 1024):
         """The part picture of a file as PNG bytes (one read-only GET of the printer's own thumbnail service, never a G-code download).
         `ref` is the `refs.thumbnail` the listing gave ("/thumb/l/<storage>/<path>" - the large size; the "/thumb/s/" icon is smaller
@@ -812,12 +847,20 @@ class PrusaLinkPrinter:
         PUT /api/v1/files/<storage>/<path>, the file's bytes as the body (application/octet-stream), with
         `Overwrite: ?0` (an existing file is NEVER replaced; the older spelling `Overwrite-File: ?0` is sent as well)
         and `Print-After-Upload: ?0` (it never starts a print). Same Digest / API-key authentication as every other call.
-        Refused unless the printer is positively idle right now. The caller makes sure the name is free."""
-        _require_idle_for_delete(self, "uploaded")
+        Allowed while the printer is printing or paused (it only needs to be connected with no print start pending);
+        if the printer itself answers 409 / 423 because it is busy, that comes back as a plain PrinterBusy.
+        The caller makes sure the name is free."""
+        _require_can_receive(self, "uploaded")
         body = bytes(data)
-        self._call("PUT", self._file_path(filename), body=body, timeout=timeout, what="upload the file",
-                   headers={"Content-Type": "application/octet-stream", "Overwrite": "?0", "Overwrite-File": "?0",
-                            "Print-After-Upload": "?0", "Content-Length": str(len(body))})
+        try:
+            self._call("PUT", self._file_path(filename), body=body, timeout=timeout, what="upload the file",
+                       headers={"Content-Type": "application/octet-stream", "Overwrite": "?0", "Overwrite-File": "?0",
+                                "Print-After-Upload": "?0", "Content-Length": str(len(body))})
+        except PrinterError as e:
+            if getattr(e, "status", None) in (409, 423) and not isinstance(e, PrinterBusy):
+                raise PrinterBusy("PrusaLink refused the file because the printer is busy printing "
+                                  f"({e.status}). Nothing was uploaded.") from e
+            raise
     # ==== end rename ====
 
     # ---- job control --------------------------------------------------------
