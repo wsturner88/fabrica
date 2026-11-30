@@ -151,6 +151,7 @@ quiet hours by default.
 |---|---|---|---|
 | `camera.thumb_refresh_s` | int | `5` | 1-120 |
 | `camera.live_max_min` | int | `30` | 1-480 |
+| `camera.remote_idle_min` | int | `10` | 1-240 |
 
 ### Costs (`costs`)
 
