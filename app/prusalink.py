@@ -673,6 +673,39 @@ class PrusaLinkPrinter:
         self.remember_details(name, rev, out)
         return out
 
+    def file_facts(self, job, timeout=5):
+        """The slicer facts of the file that is printing NOW, asked from the printer (print start; read-only).
+        `job` is the job name the snapshot shows (display name without the ending). One GET /api/v1/job: its `file`
+        object carries `meta` on most firmware; when it has no weight / length, one GET of that file's details is
+        added. Returns a files()-shaped dict ({name, display_name, print_seconds, filament_mm, weight_g, filament_type,
+        materials, ...}) or {} when the printer is not printing that file / knows nothing. Raises PrinterError on a
+        network problem (the caller catches it)."""
+        j = self._get_json("/api/v1/job", timeout=timeout, what="read the current job") or {}
+        f = j.get("file") if isinstance(j, dict) else None
+        if not isinstance(f, dict):
+            return {}
+        long_name = f.get("display_name") or f.get("name") or ""
+        if _strip_ext(long_name).strip().lower() != _strip_ext(str(job or "")).strip().lower():
+            return {}
+        facts = {**self._facts_from_name(long_name), **self._facts_from_meta(f.get("meta"), long_name)}
+        if facts.get("weight_g") is None and facts.get("filament_mm") is None:
+            folder = str(f.get("path") or "").strip("/")
+            rel = folder + "/" + (f.get("name") or "") if f.get("name") else ""
+            storage = "/" + self.storage
+            if rel.startswith(self.storage + "/"):
+                rel = rel[len(self.storage) + 1:]
+            elif (("/" + rel).startswith(storage + "/")):
+                rel = rel[len(storage):].lstrip("/")
+            if rel:
+                data = self._get_json(self._file_path(rel), timeout=timeout, what="read the file details")
+                if isinstance(data, dict):
+                    facts.update(self._facts_from_meta(data.get("meta"), long_name))
+        secs = facts.get("print_seconds")
+        return {"name": long_name, "display_name": long_name, "print_seconds": secs,
+                "filament_mm": facts.get("filament_mm"), "weight_g": facts.get("weight_g"),
+                "filament_type": facts.get("filament_type"), "materials": list(facts.get("materials") or []),
+                "nozzle_mm": facts.get("nozzle_mm"), "layer_mm": facts.get("layer_mm")}
+
     def thumbnail_png(self, name, ref=None, max_bytes=4 * 1024 * 1024):
         """The part picture of a file as PNG bytes (one read-only GET of the printer's own thumbnail service, never a G-code download).
         `ref` is the `refs.thumbnail` the listing gave ("/thumb/l/<storage>/<path>" - the large size; the "/thumb/s/" icon is smaller

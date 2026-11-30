@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Analytics counts the filament it used to miss.** A job whose file facts were not known when it printed used to count as 0 g. Now:
+  - **Filled in later:** every 10 minutes (and a minute after start-up) jobs without grams are looked up again in the file-facts cache - real facts appear once the file has been read, for example when its file list is opened.
+  - **Asked at print start:** PrusaLink and Klipper (Moonraker) printers are asked for the running file's weight and material when nothing is cached (in the background, at most 5 s; Bambu and OctoPrint are never asked). File-based printers also use the saved file-facts cache, matched by file name.
+  - **Estimated as a last resort:** print time x that printer's usual grams per hour, stored with the job and always shown with **≈** ("includes ≈ 7.5 kg estimated from print time"). A later real answer replaces an estimate. The material comes from the file name, else the printer's clearly usual material, else it stays unknown.
+  - New job-log column `grams_src` (`file` / `late` / `printer` / `estimate`; migration 3).
+- **Per-printer drill-down on Analytics.** Tap a printer: its prints, success rate, hours, filament (with the estimated share), material by family, recent prints newest first (each marked ≈ when estimated) and failure reasons; Back returns. `/api/analytics?printer=<name>` adds `recent_jobs`.
+- **Material families.** PETG, PETG-HF and PETG Basic count as one PETG line (the exact names in the tooltip); likewise PLA, ABS, ASA, TPU, PA/Nylon, PC. PCTG stays its own. Prices are unchanged.
+
+### Fixed
+
+- Jobs with no file name and no start time are left out of Analytics and History (never deleted).
+- OctoPrint / file-based jobs with no material no longer default to PLA; the material stays empty unless the file names one.
+
 - **Camera link per printer: Local / Remote.** Edit printer > Camera has a Local / Remote picker (saved without a printer test, also while printing). A **Remote** printer is one the Hub reaches over a slow or metered link (for example a VPN to another site): while it is idle its picture is kept and renewed only every **Settings > Camera > Remote printers: idle picture** minutes (default 10) - the camera is opened for one picture and closed again at once - and the camera's small stream is used where it has one (`.../stream1` -> `.../stream2`). Printing printers keep their normal pictures for the spaghetti watch. Local printers work as before.
 - **No camera while a printer is off.** For every printer, a snapshot or live view of a printer that is off answers `503` "Printer is off - camera stopped" and the camera is not read.
 - **Remote screen.** A screen that reaches the Hub over a VPN address (100.64-127.x.x, `*.ts.net`, a bare MagicDNS name) is a Remote screen by default; More > **This screen** switches Local / Remote by hand (remembered in that browser; `?screen=remote` / `?screen=local` in the address also works). On a Remote screen the fleet cards fetch a printing printer's picture every minute and an idle one's every few minutes, and only when it is newer (`GET /api/printer/<name>/snapshot?since=<time>` answers `204` when nothing is newer).

@@ -584,6 +584,41 @@ class MoonrakerPrinter:
         self._meta[key] = meta
         return meta
 
+    @staticmethod
+    def _entry_from_meta(nm, size, mod, meta):
+        """One files()-shaped dict from a file's name and its Moonraker metadata (shared by files() and file_facts())."""
+        meta = meta if isinstance(meta, dict) else {}
+        secs = meta.get("estimated_time")
+        secs = int(secs) if isinstance(secs, (int, float)) and secs > 0 else None
+        fil = meta.get("filament_total")
+        num = lambda v: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+        ftype = meta.get("filament_type")      # "PETG" or, for several materials, "PETG;PLA"
+        mats = [m.strip().upper() for m in re.split(r"[;,]", ftype) if m.strip()] if isinstance(ftype, str) else []
+        return {
+            "name": nm, "size": size, "modified": mod,
+            "print_seconds": secs,
+            "print_time": f"{secs // 3600}h{(secs % 3600) // 60:02d}m" if secs else None,
+            "filament_mm": float(fil) if isinstance(fil, (int, float)) else None,
+            "weight_g": num(meta.get("filament_weight_total")),
+            "materials": mats, "filament_type": mats[0] if mats else None,
+            "layer_mm": num(meta.get("layer_height")), "nozzle_mm": num(meta.get("nozzle_diameter")),
+            "origin": "local",
+        }
+
+    def file_facts(self, job, timeout=5):
+        """The slicer facts of the file that is printing NOW, asked from the printer (print start; read-only): the running
+        file's name from print_stats (it must be the job named), then GET /server/files/metadata?filename= for that one
+        file. Returns a files()-shaped dict or {} when the printer is not printing that file. Raises PrinterError on a
+        network problem (the caller catches it). Never stored in the listing cache."""
+        res = self._call("GET", "/printer/objects/query?print_stats", timeout=timeout, what="read the job state") or {}
+        ps = ((res.get("status") if isinstance(res, dict) else None) or {}).get("print_stats") or {}
+        fname = ps.get("filename") or ""
+        if not fname or _strip_ext(fname).strip().lower() != _strip_ext(str(job or "")).strip().lower():
+            return {}
+        meta = self._call("GET", "/server/files/metadata?" + urllib.parse.urlencode({"filename": fname}),
+                          timeout=timeout, what="read file metadata")
+        return self._entry_from_meta(fname, None, None, meta) if isinstance(meta, dict) else {}
+
     def files(self, with_meta: bool = True) -> list:
         """All G-code files under the `gcodes` root (recursive), OctoPrint-shaped dicts:
         name (path relative to gcodes/), size, modified (epoch s), print_seconds, print_time,
@@ -608,22 +643,7 @@ class MoonrakerPrinter:
                         meta = self._file_meta(nm, size, mod)
                     except PrinterError:
                         meta = {}
-            secs = meta.get("estimated_time")
-            secs = int(secs) if isinstance(secs, (int, float)) and secs > 0 else None
-            fil = meta.get("filament_total")
-            num = lambda v: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
-            ftype = meta.get("filament_type")      # "PETG" or, for several materials, "PETG;PLA"
-            mats = [m.strip().upper() for m in re.split(r"[;,]", ftype) if m.strip()] if isinstance(ftype, str) else []
-            out.append({
-                "name": nm, "size": size, "modified": mod,
-                "print_seconds": secs,
-                "print_time": f"{secs // 3600}h{(secs % 3600) // 60:02d}m" if secs else None,
-                "filament_mm": float(fil) if isinstance(fil, (int, float)) else None,
-                "weight_g": num(meta.get("filament_weight_total")),
-                "materials": mats, "filament_type": mats[0] if mats else None,
-                "layer_mm": num(meta.get("layer_height")), "nozzle_mm": num(meta.get("nozzle_diameter")),
-                "origin": "local",
-            })
+            out.append(self._entry_from_meta(nm, size, mod, meta))
         return out
 
     def open_file(self, filename: str, timeout: float = 30, headers=None):

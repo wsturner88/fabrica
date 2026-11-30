@@ -351,6 +351,33 @@ def _cached_meta_for(printer_name: str, job: str):
     return best
 
 
+def _cached_file_entry(printer_name: str, job: str):
+    """The saved file-facts cache entry (weight_g / materials) for a file-based printer's job (PrusaLink, Moonraker,
+    OctoPrint), used when the last file listing is gone (a Hub restart) or never had it. Matched by the file name after
+    the last '/' (the cache keeps the folder, a running job usually does not); two different files of that name with
+    different facts = ambiguous = None. Cache only - never asks the printer."""
+    want = costs.file_key(str(job or "").split("/")[-1])
+    if not want:
+        return None
+    prefix = f"{printer_name}|"
+    try:
+        with _cache_lock:
+            cache = _cache_load()
+    except Exception:
+        return None
+    found = {}
+    for key, meta in cache.items():
+        if not key.startswith(prefix) or not isinstance(meta, dict) or meta.get("error"):
+            continue
+        name = key[len(prefix):].rsplit("|", 1)[0]
+        if costs.file_key(name.split("/")[-1]) != want:
+            continue
+        w = meta.get("weight_g")
+        if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0:
+            found[round(float(w), 1)] = {**meta, "name": name}
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 def _seen_entry(prn, job):
     """The last listing's entry for a job name. OctoPrint reports the running job WITHOUT its folder ("Phone Stand …")
     while its file list keys the file WITH it ("Jobs/Phone Stand ….gcode"): exact key first, then the one entry
@@ -452,15 +479,60 @@ def _apply_ams_choice(prn, key: str, res: dict) -> dict:
     return res
 
 
-def _job_resolver(printer, job):
-    """JobLog resolver: file facts (grams, time, parts, material) for a job name, from caches only."""
+PRINTER_ASK_TIMEOUT_S = 5.0     # the most a print start waits for a printer to tell us about its file
+
+
+def _ask_with_timeout(fn, seconds):
+    """Run fn() in a helper thread and wait at most `seconds` for it. -> its result, or None when it is too slow or raises
+    (a slow answer is dropped; the helper thread ends by itself when the printer's own socket timeout does)."""
+    box = []
+
+    def run():
+        try:
+            box.append(fn())
+        except Exception as e:
+            print(f"[joblog] printer ask failed: {type(e).__name__}: {e}", flush=True)
+
+    t = threading.Thread(target=run, daemon=True, name="job-facts-ask")
+    t.start()
+    t.join(max(0.05, float(seconds)))
+    return box[0] if box else None
+
+
+def _ask_printer_entry(prn, job):
+    """The file facts of the running job asked from the printer itself (PrusaLink / Moonraker only: a driver with
+    `file_facts`). Bambu is never asked here (its file is read when the printer is idle; refill_missing fills it later),
+    nor OctoPrint. Never raises, never waits longer than PRINTER_ASK_TIMEOUT_S."""
+    if getattr(prn, "kind", "") in ("octoprint", "bambu") or not _is_octo(prn) or not hasattr(prn, "file_facts"):
+        return None
+    entry = _ask_with_timeout(lambda: prn.file_facts(job, timeout=PRINTER_ASK_TIMEOUT_S), PRINTER_ASK_TIMEOUT_S)
+    return entry if isinstance(entry, dict) and entry else None
+
+
+def _job_resolver(printer, job, ask_printer=False):
+    """JobLog resolver: file facts (grams, time, parts, material) for a job name, from caches only.
+    With ask_printer=True (the job log, at print start only) a file-based printer with nothing cached
+    (PrusaLink, Moonraker) is asked for that one file, with a short timeout; the answer is used as-is."""
     prn = PRINTERS.get((printer or "").lower())
     key = costs.file_key(job)
     if prn is None or not key:
         return {}
     if _is_octo(prn):
         entry = _seen_entry(prn, job)
-        return joblog.resolved_from_file_entry(entry, kind=getattr(prn, "kind", None)) if entry else {}
+        res = joblog.resolved_from_file_entry(entry, kind=getattr(prn, "kind", None)) if entry else {}
+        if res.get("grams") is None:                     # no listing (or no grams in it): the saved file-facts cache
+            cached = _cached_file_entry(prn.name, job)
+            if cached:
+                got = joblog.resolved_from_file_entry(cached, kind=getattr(prn, "kind", None))
+                if got.get("grams") is not None:
+                    res = {**res, **{k: v for k, v in got.items() if v not in (None, [], "")}}
+        if ask_printer and res.get("grams") is None:
+            asked = _ask_printer_entry(prn, job)
+            if asked:
+                got = joblog.resolved_from_file_entry(asked, kind=getattr(prn, "kind", None))
+                if got.get("grams") is not None:
+                    return {**res, **{k: v for k, v in got.items() if v not in (None, [], "")}}
+        return res
     meta = _cached_meta_for(prn.name, job)
     if not meta:
         return {}
@@ -474,6 +546,7 @@ def _job_resolver(printer, job):
 
 
 JOBLOG = joblog.JobLog(os.path.join(DATA_DIR, "jobs.sqlite"), resolver=_job_resolver,
+                       printer_asker=lambda printer, job: _job_resolver(printer, job, ask_printer=True),
                        rates=lambda: costs.Rates.from_settings(SETTINGS.get),
                        tz=SETTINGS.get("general.timezone"))
 SETTINGS.subscribe(lambda _changed=None: setattr(JOBLOG, "tz", JOBLOG._tz(SETTINGS.get("general.timezone"))))
@@ -744,6 +817,36 @@ def _detection_line(name: str) -> dict:
     return {"state": v["level"], "text": f"{word} \u00b7 {score}" + (f" \u00b7 LEARNING - {relearn}" if relearn else "") + learn, "score": v["score"]}
 
 
+REFILL_FIRST_S = 60.0          # the first look for jobs with missing grams: shortly after start-up
+REFILL_EVERY_S = 600.0         # then every 10 minutes
+_refill_state = {"next": None, "busy": False}
+
+
+def _refill_jobs_run():
+    try:
+        n = JOBLOG.refill_missing()
+        if n:
+            print(f"[joblog] filled grams for {n} earlier job(s): {JOBLOG.last_refill}", flush=True)
+    except Exception as e:
+        print(f"[joblog] refill failed: {type(e).__name__}: {e}", flush=True)
+    finally:
+        _refill_state["busy"] = False
+
+
+def _maybe_refill_jobs():
+    """From the existing event tick: when it is due, start ONE short-lived helper thread that fills the grams of ended
+    jobs that have none (the file facts may be cached by now, or an estimate is made). No thread of its own between runs."""
+    now = time.monotonic()
+    if _refill_state["next"] is None:
+        _refill_state["next"] = now + REFILL_FIRST_S
+        return
+    if now < _refill_state["next"] or _refill_state["busy"]:
+        return
+    _refill_state["next"] = now + REFILL_EVERY_S
+    _refill_state["busy"] = True
+    threading.Thread(target=_refill_jobs_run, daemon=True, name="joblog-refill").start()
+
+
 def _event_tick():
     fleet = _fleet_snapshots()
     WATCHER.update(fleet)
@@ -751,6 +854,7 @@ def _event_tick():
         JOBLOG.observe(fleet)        # closes a log row whose end event never came (same tick, no extra traffic)
     except Exception as e:
         print(f"[joblog] observe failed: {type(e).__name__}: {e}", flush=True)
+    _maybe_refill_jobs()
     # ==== analytics ====
     try:
         UPTIME.observe_fleet(fleet)  # appends one line only when a printer's reachability changed (and stayed changed)
@@ -5792,9 +5896,10 @@ UPTIME = uptime.UptimeLog(DATA_DIR)      # <data dir>/uptime.jsonl: one line per
 async def _api_analytics(request: Request):
     q = request.query_params
     pf, info = _request_filter(request)
+    one = len([x for x in q.getlist("printer") if x.strip()]) == 1 and not q.getlist("group")      # ?printer=<name> alone = the drill-down: adds its recent prints
     try:
         out = await _run(analytics.summary, JOBLOG, UPTIME, q.get("period") or "30d", pf, None,
-                         [p.name for p in list(PRINTERS.values())])
+                         [p.name for p in list(PRINTERS.values())], analytics.RECENT_JOBS if one else 0)
     except ValueError as e:
         return _bad_request(e)
     return JSONResponse({**out, **({"filter": info} if info else {})})

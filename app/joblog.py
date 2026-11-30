@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sqlite3
+import statistics
 import threading
 import time
 import uuid
@@ -205,13 +206,31 @@ def resolved_from_cached_meta(meta, parts=None, plate=None, file=None, model=Non
         "filaments": meta.get("filaments"), "model": model or meta.get("printer_model_id"), "kind": "bambu"})
 
 
+_NAME_MATERIALS = ("PETG", "PLA", "TPU", "ASA", "ABS", "PA", "PC")     # longer names first: "PETG" is tried before "PLA"
+_NAME_MAT_RE = {m: re.compile(r"(?<![A-Za-z0-9])" + m + r"(?![A-Za-z])", re.I) for m in _NAME_MATERIALS}
+
+
+def material_from_name(name):
+    """The filament a slicer wrote into a file name ("Phone_Stand_0.4n_0.2mm_PETG_MK4_2h5m.gcode" -> "PETG"), or None.
+    Only a whole word counts (a "PA" inside "PAPER" does not), and the longer names are tried first."""
+    n = str(name or "")
+    for m in _NAME_MATERIALS:
+        if _NAME_MAT_RE[m].search(n):
+            return m
+    return None
+
+
 def resolved_from_file_entry(entry, material=None, kind=None) -> dict:
     """Resolver answer from an OctoPrint / PrusaLink / Moonraker `files()` entry
     (print_seconds + filament_mm). Grams are derived from the length (1.75 mm, density by
-    material; pass `material` if known, else PLA is assumed). One part per print is assumed."""
+    material; pass `material` if known). The material is the one the entry names, else the one in the
+    file name; when there is none the material stays EMPTY (nothing is invented; the length -> grams
+    maths then uses the default density). One part per print is assumed."""
     if not isinstance(entry, dict):
         return {}
-    mat = material or entry.get("filament_type") or "PLA"
+    mats = [m for m in (entry.get("materials") or []) if isinstance(m, str) and m.strip()]
+    mat = material or entry.get("filament_type") or (mats[0] if mats else None) \
+        or material_from_name(entry.get("display_name")) or material_from_name(entry.get("name"))
     w = entry.get("weight_g")
     grams = round(float(w), 2) if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0 \
         else _costs.grams_from_mm(entry.get("filament_mm"), mat)
@@ -259,11 +278,21 @@ MIGRATIONS = [
     (2, """
     ALTER TABLE jobs ADD COLUMN pause_reason TEXT;
     """),
+    # where a job's grams come from (Analytics audit 2026-11-30): NULL = an older row, read as 'file' when it has grams;
+    # 'file' = the slicer file's facts when the job was logged; 'late' = the same facts, filled in after the job ended;
+    # 'printer' = asked from the printer at print start; 'estimate' = print time x that printer's usual grams per hour.
+    (3, """
+    ALTER TABLE jobs ADD COLUMN grams_src TEXT;
+    """),
 ]
 
 _COLUMNS = ("id printer kind model file file_key plate started_at ended_at duration_s result percent "
             "est_seconds grams_est grams_used material colour filaments parts parts_source pauses error "
-            "ext_job_id source last_seen_at pause_reason").split()
+            "ext_job_id source last_seen_at pause_reason grams_src").split()
+
+
+# A junk row has neither a file name nor a start time: nothing to show in History (it is filtered, never deleted).
+_NOT_JUNK = "NOT ((file IS NULL OR file = '') AND started_at IS NULL)"
 
 
 def _period_seconds(period):
@@ -314,9 +343,15 @@ class JobLog:
 
     def __init__(self, path, resolver=None, rates=None, clock=time.time, tz="UTC",
                  orphan_grace_s=120, stale_after_s=48 * 3600, dup_window_s=300, touch_every_s=60,
-                 mono=None):
+                 mono=None, printer_asker=None):
         self.path = path
         self.resolver = resolver              # callable(printer, job_name) -> dict | None
+        # callable(printer, job_name) -> dict | None: may ask the printer itself. Used ONLY when a print starts and the
+        # resolver (caches) had no grams; the Hub keeps it short (a few seconds at most) and never lets it raise.
+        self.printer_asker = printer_asker
+        self._refill_tried = {}               # job id -> time refill_missing last looked at it (so unfillable rows are not retried every run)
+        self.refill_retry_s = 3600.0
+        self.last_refill = {"late": 0, "estimate": 0}
         self._rates = rates                   # Rates | callable() -> Rates | None
         self.clock = clock
         # Elapsed time must survive the wall clock being stepped (a Pi without an RTC boots with a stale
@@ -645,6 +680,16 @@ class JobLog:
             print(f"[joblog] resolver failed for {printer}/{job}: {type(e).__name__}: {e}", flush=True)
             return {}
 
+    def _ask_printer(self, printer, job) -> dict:
+        """File facts asked from the printer itself (print start only). {} when there is no asker or it fails."""
+        if self.printer_asker is None:
+            return {}
+        try:
+            return normalize_resolved(self.printer_asker(printer, job))
+        except Exception as e:                 # a failing printer must never break logging
+            print(f"[joblog] printer ask failed for {printer}/{job}: {type(e).__name__}: {e}", flush=True)
+            return {}
+
     # ---- finding rows -----------------------------------------------------
 
     def _open_rows(self, printer):
@@ -694,15 +739,37 @@ class JobLog:
         for r in rows:                         # an older job never closed: it ended without telling us
             self._close(r, ts, "unknown", error="superseded: a new print started before this one reported an end")
         res = self._resolve(printer, job)
+        src = "file" if res.get("grams") is not None else None
         jid = self._insert(printer=printer, kind=res.get("kind"), model=res.get("model"), file=job or None,
                            file_key=key or None, plate=res.get("plate"), started_at=ts, result="running",
-                           percent=0.0, est_seconds=res.get("seconds"), grams_est=res.get("grams"),
+                           percent=0.0, est_seconds=res.get("seconds"), grams_est=res.get("grams"), grams_src=src,
                            material=res.get("material"), colour=res.get("colour"),
                            filaments=json.dumps(res.get("filaments") or []), parts=res.get("parts"),
                            parts_source=res.get("parts_source"), ext_job_id=data.get("job_id"),
                            last_seen_at=ts, source="event")
         self._start_offset[jid] = self._clock_offset          # so a later clock step is not counted as print time
+        if src is None and job and self.printer_asker is not None:
+            # the caches knew nothing: ask the printer about this one file - in the background, so a slow printer never holds up
+            # the event loop (or this lock); the answer fills the row only if it still has no grams
+            threading.Thread(target=self._fill_from_printer, args=(jid, printer, job), daemon=True, name="job-facts").start()
         return jid
+
+    def _fill_from_printer(self, jid, printer, job):
+        ans = self._ask_printer(printer, job)
+        if ans.get("grams") is None:
+            return
+        fields = {"grams_est": ans["grams"], "grams_src": "printer"}
+        for col, k in (("material", "material"), ("colour", "colour"), ("est_seconds", "seconds"), ("parts", "parts"),
+                       ("kind", "kind"), ("model", "model")):
+            if ans.get(k) not in (None, "", []):
+                fields[col] = ans[k]
+        if ans.get("filaments"):
+            fields["filaments"] = json.dumps(ans["filaments"])
+        try:
+            cols = ", ".join(f"{k}=?" for k in fields)      # one statement: fills the row only while it still has no grams
+            self._exec(f"UPDATE jobs SET {cols} WHERE id=? AND grams_est IS NULL", (*fields.values(), jid))
+        except Exception as e:
+            print(f"[joblog] printer facts not saved: {type(e).__name__}: {e}", flush=True)
 
     def _on_paused(self, printer, ts, data):
         rows = self._open_rows(printer)
@@ -772,7 +839,10 @@ class JobLog:
                            material=res.get("material"), colour=res.get("colour"),
                            filaments=json.dumps(res.get("filaments") or []), parts=res.get("parts"),
                            parts_source=res.get("parts_source"), error=data.get("error") or None,
-                           ext_job_id=data.get("job_id"), source="late", last_seen_at=ts)
+                           ext_job_id=data.get("job_id"), source="late", last_seen_at=ts,
+                           grams_src="file" if res.get("grams") is not None else None)
+        if res.get("grams") is None:
+            self._estimate_row(jid)
         return jid
 
     @staticmethod
@@ -805,6 +875,8 @@ class JobLog:
             res = self._resolve(row["printer"], row["file"])
             if res:
                 grams = res.get("grams")
+                if grams is not None:
+                    fields["grams_src"] = "file"
                 for k, col in (("grams", "grams_est"), ("seconds", "est_seconds"), ("parts", "parts"),
                                ("parts_source", "parts_source"), ("material", "material"),
                                ("colour", "colour"), ("model", "model"), ("kind", "kind")):
@@ -813,10 +885,165 @@ class JobLog:
                 if res.get("filaments") and not json.loads(row["filaments"] or "[]"):
                     fields["filaments"] = json.dumps(res["filaments"])
         fields["grams_used"] = self._used(grams, result, pc)
+        if grams is None and result in ("finished", "failed", "cancelled"):
+            # still nothing after the one retry: estimate from the print time (the printer's usual grams per hour)
+            row_now = {**dict(row), **fields, "ended_at": ts}
+            est = self._estimate_fields(row_now)
+            if est:
+                fields.update(est)
+                fields["grams_used"] = self._used(est["grams_est"], result, pc)
         self._update(row["id"], **fields)
         self._touched.pop(row["id"], None)
         self._start_offset.pop(row["id"], None)
         self._idle_since.pop(row["printer"], None)
+
+    # ---- grams that were missing: fill them later, or estimate them -----------
+
+    MIN_OWN_JOBS_FOR_RATE = 3             # a printer's own grams-per-hour needs this many finished jobs with file grams
+    MIN_RATE_DURATION_S = 600             # ... each at least 10 minutes long
+
+    def _usual_rates(self):
+        """({printer lower: [grams per hour, ...]}, [every printer's]) from FINISHED jobs that have the slicer file's
+        grams (an estimate row never feeds a later estimate) and a plausible duration over 10 minutes."""
+        per, fleet = {}, []
+        for r in self._q("SELECT printer, grams_est, duration_s, est_seconds FROM jobs WHERE result='finished' "
+                         "AND ended_at IS NOT NULL AND grams_est > 0 AND duration_s > ? "
+                         "AND (grams_src IS NULL OR grams_src != 'estimate')", (self.MIN_RATE_DURATION_S,)):
+            if not _costs.duration_plausible(r["duration_s"], r["est_seconds"]):
+                continue
+            gph = r["grams_est"] / (r["duration_s"] / 3600.0)
+            per.setdefault((r["printer"] or "").lower(), []).append(gph)
+            fleet.append(gph)
+        return per, fleet
+
+    def _usual_rate(self, printer, rates=None):
+        """That printer's median grams per hour (>= 3 own jobs), else the fleet's median, else None."""
+        per, fleet = rates if rates is not None else self._usual_rates()
+        own = per.get((printer or "").lower()) or []
+        if len(own) >= self.MIN_OWN_JOBS_FOR_RATE:
+            return statistics.median(own)
+        return statistics.median(fleet) if fleet else None
+
+    def _usual_material(self, printer):
+        """The material this printer has used the most grams of (real file facts only), or None. Only when it is clearly
+        the printer's usual one: at least 3 such jobs, and that material is 70 % or more of their grams - otherwise an
+        estimate stays "material unknown" rather than guessing (one PLA job must not label every later job PLA)."""
+        r = self._q("SELECT material, SUM(grams_est) AS g, COUNT(*) AS n FROM jobs WHERE LOWER(printer)=LOWER(?) AND material IS NOT NULL "
+                    "AND material != '' AND grams_est > 0 AND (grams_src IS NULL OR grams_src != 'estimate') "
+                    "GROUP BY UPPER(material) ORDER BY g DESC", (printer,))
+        if not r:
+            return None
+        total, jobs = sum(x["g"] or 0 for x in r), sum(x["n"] or 0 for x in r)
+        if jobs < 3 or total <= 0 or (r[0]["g"] or 0) / total < 0.7:
+            return None
+        return r[0]["material"]
+
+    def _estimate_fields(self, row, rates=None):
+        """The columns for a job with no file facts at all: grams_est from print time x the printer's usual grams per hour.
+
+        analytics / costs count a job as grams_est x fr, where fr is 1 for a finished job and percent/100 for a failed or
+        cancelled one. The hours actually printed are already "what was used", so for a failed / cancelled job the stored
+        grams_est is rate x hours / fr (then grams_est x fr = rate x hours printed). When fr is 0.05 or less (or the percent
+        is unknown) that division would blow up a guess: such a row is left alone. The result is also capped at 1.5 x the
+        rate x the slicer's estimated hours when the estimate is known. None = no estimate possible.
+        Material: the one in the file name, else the printer's usual one, else empty (never invented)."""
+        if row.get("result") not in ("finished", "failed", "cancelled"):
+            return None
+        rate = self._usual_rate(row.get("printer"), rates)
+        if not rate or rate <= 0:
+            return None
+        if row.get("result") == "finished":
+            fr = 1.0
+        else:
+            pc = _costs._f(row.get("percent"))
+            fr = None if pc is None else min(1.0, max(0.0, pc / 100.0))
+            if fr is None or fr <= 0.05:
+                return None
+        d, est = _costs._f(row.get("duration_s")), _costs._f(row.get("est_seconds"))
+        if d is not None and _costs.duration_plausible(d, est):
+            hours = d / 3600.0
+        elif est and est > 0:
+            hours = est * fr / 3600.0
+        else:
+            return None
+        if hours <= 0:
+            return None
+        grams = rate * hours / fr
+        if est and est > 0:
+            grams = min(grams, rate * est / 3600.0 * 1.5)
+        grams = round(grams, 2)
+        if grams <= 0:
+            return None
+        out = {"grams_est": grams, "grams_src": "estimate"}
+        if not (row.get("material") or "").strip():
+            mat = material_from_name(row.get("file")) or self._usual_material(row.get("printer"))
+            if mat:
+                out["material"] = mat
+        return out
+
+    def _estimate_row(self, jid):
+        """Estimate one just-logged ended row (a late row) when it has no grams."""
+        try:
+            rows = self._q("SELECT * FROM jobs WHERE id=?", (jid,))
+            if rows and rows[0]["grams_est"] is None:
+                est = self._estimate_fields(rows[0])
+                if est:
+                    est["grams_used"] = self._used(est["grams_est"], rows[0]["result"], rows[0]["percent"])
+                    self._update(jid, **est)
+        except Exception as e:
+            print(f"[joblog] estimate failed for job {jid}: {type(e).__name__}: {e}", flush=True)
+
+    def refill_missing(self, limit=200) -> int:
+        """Give ENDED jobs (finished / failed / cancelled) that have no grams their grams, now that the file's facts may be
+        known: the resolver is asked again for each (printer, file) and, when it answers with grams, grams_est, material,
+        colour, filaments, est_seconds and parts are filled (only columns that are empty) and grams_src is 'late'.
+        A row the resolver still cannot answer gets the print-time estimate (grams_src 'estimate'). An 'estimate' row is
+        looked at again too, and is replaced only by real grams. Result, percent and times are never touched; running
+        rows are never touched. A row that stayed unfillable is not looked at again for `refill_retry_s`.
+        Cheap and exception-safe (one bad row is skipped). Returns how many rows were changed (self.last_refill splits it)."""
+        late = est_n = 0
+        try:
+            now = self.clock()
+            rows = self._q("SELECT * FROM jobs WHERE ended_at IS NOT NULL AND result IN ('finished','failed','cancelled') "
+                           "AND (grams_est IS NULL OR grams_src = 'estimate') ORDER BY ended_at DESC")
+            rows = [r for r in rows if now - self._refill_tried.get(r["id"], -1e12) >= self.refill_retry_s][:max(1, int(limit))]
+            rates = None
+            for r in rows:
+                try:
+                    self._refill_tried[r["id"]] = now
+                    real = self._resolve(r["printer"], r["file"]) if r["file"] else {}
+                    g = real.get("grams")
+                    if g is not None and g > 0:
+                        was_est = r["grams_src"] == "estimate"
+                        fields = {"grams_est": g, "grams_src": "late", "grams_used": self._used(g, r["result"], r["percent"])}
+                        for k, col in (("seconds", "est_seconds"), ("parts", "parts"), ("parts_source", "parts_source"),
+                                       ("colour", "colour")):
+                            if r[col] is None and real.get(k) is not None:
+                                fields[col] = real[k]
+                        if real.get("material") and (was_est or not (r["material"] or "").strip()):
+                            fields["material"] = real["material"]     # an estimate's material was a guess: real facts replace it
+                        if real.get("filaments") and not json.loads(r["filaments"] or "[]"):
+                            fields["filaments"] = json.dumps(real["filaments"])
+                        cols = ", ".join(f"{k}=?" for k in fields)
+                        self._exec(f"UPDATE jobs SET {cols} WHERE id=? AND ended_at IS NOT NULL "
+                                   "AND (grams_est IS NULL OR grams_src = 'estimate')", (*fields.values(), r["id"]))
+                        late += 1
+                    elif r["grams_est"] is None:
+                        if rates is None:
+                            rates = self._usual_rates()
+                        e = self._estimate_fields(r, rates)
+                        if e:
+                            e["grams_used"] = self._used(e["grams_est"], r["result"], r["percent"])
+                            cols = ", ".join(f"{k}=?" for k in e)
+                            self._exec(f"UPDATE jobs SET {cols} WHERE id=? AND ended_at IS NOT NULL AND grams_est IS NULL",
+                                       (*e.values(), r["id"]))
+                            est_n += 1
+                except Exception as e:
+                    print(f"[joblog] refill skipped job {r.get('id')}: {type(e).__name__}: {e}", flush=True)
+        except Exception as e:
+            print(f"[joblog] refill failed: {type(e).__name__}: {e}", flush=True)
+        self.last_refill = {"late": late, "estimate": est_n}
+        return late + est_n
 
     # ---- fleet observation ------------------------------------------------
 
@@ -1109,7 +1336,7 @@ class JobLog:
         """Newest first. `printer` filters (case-insensitive); `result` is one of RESULTS.
         Each job's cost `total` is filament only unless machine costs are on (setting, or include_machine=True)."""
         limit = max(1, min(int(limit or 50), 1000))
-        where, args = [], []
+        where, args = [_NOT_JUNK], []
         pc = _printer_clause(printer)
         if pc:
             where.append(pc[0])
@@ -1132,7 +1359,7 @@ class JobLog:
         secs = _period_seconds(period)
         now = self.clock() if now is None else now
         since = None if secs is None else now - secs
-        where, args = [], []
+        where, args = [_NOT_JUNK], []
         if since is not None:
             where.append("COALESCE(ended_at, started_at) >= ?")
             args.append(since)
@@ -1165,8 +1392,9 @@ class JobLog:
             by_printer.setdefault(r["printer"], []).append(r)
             by_file.setdefault(_costs.file_key(r.get("file")) or "(unnamed)", []).append(r)
             if r["result"] in ("finished", "failed", "cancelled"):
-                for t, g in _costs.material_grams(r).items():
-                    by_mat[t] = round(by_mat.get(t, 0.0) + g, 2)
+                for t, g in _costs.material_grams(r).items():          # one line per material family (PETG-HF counts as PETG)
+                    f = _costs.material_family(t)
+                    by_mat[f] = round(by_mat.get(f, 0.0) + g, 2)
         slim = ("jobs", "finished", "failed", "cancelled", "success_rate", "hours", "grams_used",
                 "good_parts", "true_cost_per_part", "clean_cost_per_part")
         out["by_printer"] = {}
@@ -1212,7 +1440,8 @@ class JobLog:
             for r in sub:
                 if r["result"] in ("finished", "failed", "cancelled"):
                     for t, g in _costs.material_grams(r).items():
-                        mats[t] = round(mats.get(t, 0.0) + g, 2)
+                        f = _costs.material_family(t)
+                        mats[f] = round(mats.get(f, 0.0) + g, 2)
             return {**{k: a[k] for k in slim}, "cost_total": a["cost"]["total"],
                     "cost_total_with_machine": a["cost"]["total_with_machine"],
                     "wasted_on_failures": a["cost"]["wasted_on_failures"],

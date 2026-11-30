@@ -218,6 +218,34 @@ def grams_used(job):
     return round(est * fr, 3)
 
 
+# Material families: the exact names a slicer / printer reports (PETG-HF, "PETG BASIC", PLA+, "TPU 95A" ...) are many; the pages
+# show one row per family. Display only: pricing keeps using the exact name (price_per_kg).
+_FAMILY_PREFIXES = (("PETG", "PETG"), ("PLA", "PLA"), ("ABS", "ABS"), ("ASA", "ASA"), ("TPU", "TPU"),
+                    ("NYLON", "PA"), ("PA", "PA"), ("PCTG", "PCTG"), ("PC", "PC"))       # PCTG is a copolyester (PETG-like), not polycarbonate
+
+
+def material_family(name) -> str:
+    """'PETG-HF' / 'PETG BASIC' -> 'PETG', 'PLA+' / 'PLA SILK' -> 'PLA', 'TPU 95A' -> 'TPU', 'NYLON' / 'PA12-CF' -> 'PA',
+    'PC-CF' -> 'PC', 'PCTG' stays 'PCTG'; blank -> '?' (unknown); any other name stays as written (upper case)."""
+    m = " ".join(str(name or "").split()).upper()
+    if not m or m == "?":
+        return "?"
+    for pre, fam in _FAMILY_PREFIXES:
+        if m.startswith(pre):
+            return fam
+    return m
+
+
+def family_grams(mg) -> dict:
+    """{exact material: grams} -> {family: {"grams": total, "names": {exact: grams}}} (what a tooltip needs)."""
+    out = {}
+    for t, g in (mg or {}).items():
+        f = out.setdefault(material_family(t), {"grams": 0.0, "names": {}})
+        f["grams"] += g
+        f["names"][t] = f["names"].get(t, 0.0) + g
+    return out
+
+
 def material_grams(job) -> dict:
     """{material type: grams used}. Uses the per-filament list when it is complete, else puts
     everything on the job's main material."""
@@ -408,7 +436,8 @@ def file_costs(jobs, rates: Rates, last_n=None, include_machine=None) -> dict:
 
 
 def material_series(jobs, bucket="day", tz=None) -> list:
-    """Grams used per day / week (ISO, Monday) / month, by material, oldest first.
+    """Grams used per day / week (ISO, Monday) / month, by material FAMILY (PETG-HF counts as PETG), oldest first;
+    `names` keeps the exact names inside each family.
     Buckets with no print are omitted. Dates are in `tz` (a tzinfo; default UTC)."""
     tz = tz or datetime.timezone.utc
     buckets = {}
@@ -427,10 +456,13 @@ def material_series(jobs, bucket="day", tz=None) -> list:
             key = monday.isoformat()
         else:
             key = d.isoformat()
-        b = buckets.setdefault(key, {"bucket": key, "grams": 0.0, "by_material": {}})
+        b = buckets.setdefault(key, {"bucket": key, "grams": 0.0, "by_material": {}, "names": {}})
         for t, g in mg.items():
+            fam = material_family(t)
             b["grams"] += g
-            b["by_material"][t] = round(b["by_material"].get(t, 0.0) + g, 3)
+            b["by_material"][fam] = round(b["by_material"].get(fam, 0.0) + g, 3)
+            nm = b["names"].setdefault(fam, {})
+            nm[t] = round(nm.get(t, 0.0) + g, 3)
     out = [buckets[k] for k in sorted(buckets)]
     for b in out:
         b["grams"] = round(b["grams"], 2)

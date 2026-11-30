@@ -3227,6 +3227,13 @@ async function hiDetail(id){
   #an-ctl .seg button { min-width:0; flex:none; min-height:44px; font-size:15px; padding:6px 10px; }
   #an-ctl > button { min-height:44px; font-size:15px; padding:6px 12px; white-space:nowrap; }
   .an-per .sh { display:none; }
+  #an-ctl > .an-back { min-height:44px; font-size:15px; padding:6px 14px; white-space:nowrap; font-weight:700; }
+  .at .tr[data-act="anPrinter"] { cursor:pointer; min-height:44px; }
+  .at .tr[data-act="anPrinter"]:hover, .at .tr[data-act="anPrinter"]:focus-visible { background:var(--card2); outline:none; }
+  .at .tr[data-act="anPrinter"] .first b::after { content:" \203A"; color:var(--dim); }
+  .an-names { display:block; font-size:12px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  h2.an-dh { font-size:20px; margin:2px 0 6px; display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 12px; }
+  h2.an-dh small { font-size:13px; color:var(--dim); font-weight:400; }
   #an-body { flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; margin-top:8px; padding:2px 4px 12px 2px;
              overscroll-behavior:contain; -webkit-overflow-scrolling:touch; touch-action:pan-y; }
   .an-tiles { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:8px; }
@@ -3267,6 +3274,7 @@ async function hiDetail(id){
     #an-head .grow { order:1; }
     #an-ctl > .an-more, #an-ctl > .an-close { order:2; flex:none; min-width:0; padding:6px 10px; }
     #an-ctl > select { order:3; flex:1 1 104px; min-width:104px; max-width:none; padding:6px 4px; font-size:16px; }
+    #an-ctl > .an-back { order:3; flex:1 1 104px; min-width:104px; padding:6px 4px; }
     #an-ctl > .an-per { order:4; flex:0 0 auto; gap:3px; }
     #an-ctl .seg button { flex:none; min-width:40px; padding:6px 2px; font-size:14px; }      /* five buttons + the group picker share ONE row on a 375 px phone */
     .an-per .lg { display:none; } .an-per .sh { display:inline; }
@@ -3295,6 +3303,9 @@ async function hiDetail(id){
   html.lay-5in #an-ctl .an-per button[aria-checked="true"] { background:var(--card2); border:2px solid var(--txt); font-weight:800; }
   html.lay-5in #an-ctl .an-per button[aria-checked="true"]::before { content:"\2714\00a0"; }
   html.lay-5in #an-ctl > select { flex:0 1 auto; min-width:64px; max-width:140px; height:44px; padding:0 4px; font-size:16px; }
+  html.lay-5in #an-ctl > .an-back { flex:0 0 auto; height:44px; padding:0 11px; font-size:14px; min-width:0; }
+  html.lay-5in h2.an-dh { font-size:16px; margin:0; flex:none; }
+  html.lay-5in .an-panel .an-grid { grid-template-columns:minmax(0,1fr); }
   html.lay-5in #an-ctl > .an-more { flex:0 0 auto; height:44px; padding:0 9px; font-size:14px; min-width:0; }
   html.lay-5in #an-ctl > .an-close { flex:none; height:44px; padding:0 11px; font-size:14px; min-width:0; }       /* Close: always on screen */
   html.lay-5in #an-body { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:6px; overflow:hidden; margin:0; padding:0; }
@@ -3323,18 +3334,19 @@ async function hiDetail(id){
   html[data-view="desktop"] #an-body > * { max-width:1700px; }
   html[data-view="desktop"] #an-ctl .seg button, html[data-view="desktop"] #an-ctl > button, html[data-view="desktop"] #an-ctl select { min-height:36px; }
   html[data-view="desktop"] .at .tr { padding:9px 0; }
+  html[data-view="desktop"] .at .tr[data-act="anPrinter"] { min-height:0; }
 </style>
 <script>
 // ==== analytics ====
-const AN = { period:'30d', group:null, groups:[], st:null, err:'', timer:null, sig:'', tab:'trend', key:'' };       // group: null = not chosen yet (starts as the group the fleet page shows), '' = all printers
+const AN = { period:'30d', group:null, groups:[], st:null, err:'', timer:null, sig:'', tab:'trend', key:'', printer:null };       // group: null = not chosen yet (starts as the group the fleet page shows), '' = all printers
 const AN_PERIODS = [['7d', '7 days', '7 d', '7d'], ['30d', '30 days', '30 d', '30d'], ['90d', '90 days', '90 d', '90d'], ['1y', '1 year', '1 y', 'year'], ['all', 'All time', 'All', 'all']];     // [key, long, short, the period name /api/jobs.csv knows]
 const AN_TABS = [['trend', 'Trend'], ['printers', 'Printers'], ['materials', 'Materials'], ['failures', 'Failures'], ['files', 'Top files']];
 const AN_OUTCOME = { failed:'✖ Failed', cancelled:'■ Cancelled', unknown:'? Unknown outcome' };
 
 function anLeave(){ clearTimeout(AN.timer); }
-const anQuery = () => '?period=' + AN.period + (AN.group ? '&group=' + pu(AN.group) : '');
+const anQuery = () => '?period=' + AN.period + (AN.printer ? '&printer=' + pu(AN.printer) : (AN.group ? '&group=' + pu(AN.group) : ''));      // one printer (the drill-down) is asked for on its own, never with a group
 async function openAnalytics(){
-  AN.err = ''; AN.sig = ''; AN.st = null;
+  AN.err = ''; AN.sig = ''; AN.st = null; AN.printer = null;
   show('analytics');
   $('an-body').innerHTML = '<div class="note">Loading the analytics&hellip;</div>';
   anHead();
@@ -3350,11 +3362,14 @@ async function openAnalytics(){
 function anHead(){
   const grp = AN.groups.length ? `<select class="an-grp" aria-label="Which printers" onchange="anSetGroup(this.value)"><option value="">All printers</option>${
     AN.groups.map(g => `<option value="${esc(g)}"${pgHas([g], AN.group) ? ' selected' : ''}>Group: ${esc(g)}</option>`).join('')}</select>` : '';
-  $('an-ctl').innerHTML = `${grp}<div class="seg an-per" role="radiogroup" aria-label="Period">${AN_PERIODS.map(([k, l, sh]) =>
+  const back = '<button type="button" class="an-back" data-act="anBack" title="Back to all printers">&#8249; Back</button>';      // the drill-down's Back takes the group picker's place
+  $('an-ctl').innerHTML = `${AN.printer ? back : grp}<div class="seg an-per" role="radiogroup" aria-label="Period">${AN_PERIODS.map(([k, l, sh]) =>
       `<button role="radio" aria-checked="${AN.period === k}" aria-label="${esc(l)}" data-p="${esc(k)}" onclick="anSetPeriod(this.dataset.p)"><span class="lg">${esc(l)}</span><span class="sh">${esc(sh)}</span></button>`).join('')}</div>
     <button type="button" class="an-more" data-act="anMore" aria-haspopup="dialog" title="Download CSV">More &#8943;</button>
     <button type="button" class="an-close" onclick="show('home')">Close</button>`;
 }
+function anDrill(name){ AN.printer = name; AN.sig = ''; AN.st = null; $('an-body').innerHTML = '<div class="note">Loading the analytics&hellip;</div>'; anHead(); anLoad(); }
+function anBack(){ AN.printer = null; AN.sig = ''; AN.st = null; $('an-body').innerHTML = '<div class="note">Loading the analytics&hellip;</div>'; anHead(); anLoad(); }
 function anSetPeriod(p){ AN.period = p; AN.sig = ''; anHead(); anLoad(); }
 function anSetGroup(g){ AN.group = g; AN.sig = ''; anHead(); anLoad(); }
 async function anLoad(){
@@ -3374,6 +3389,8 @@ async function anLoad(){
 
 const anCur = () => (AN.st && AN.st.currency) || '$';
 const anMoney = (v, per) => v == null ? '—' : esc(anCur()) + Number(v).toFixed(per && Math.abs(v) < 1 ? 3 : (Math.abs(v) >= 1000 ? 0 : 2));
+const anEst = (g, e) => (Number(e) > 0 ? '\u2248\u00a0' : '') + hiGrams(g);                  // a filament figure that includes estimated grams carries the sign: \u2248 1.20 kg
+const anEstNote = e => 'includes \u2248 ' + hiGrams(e) + ' estimated from print time';
 const anPct = v => v == null ? '—' : Math.round(Number(v) * 100) + '%';
 const anNum = (v, d) => v == null ? '—' : Number(v).toFixed(d == null ? 0 : d);
 const anHours = h => h == null ? '—' : (Number(h) >= 100 ? Math.round(h) : Number(h).toFixed(1)) + ' h';
@@ -3421,7 +3438,9 @@ function anTiles(st){
     + tile('Prints', 'Prints', esc(t.prints), esc(t.finished) + ' finished &middot; ' + esc(bad) + ' failed' + (t.running ? ' &middot; ' + esc(t.running) + ' running' : ''), esc(t.finished) + ' finished &middot; ' + esc(bad) + ' failed')
     + tile('Success rate', 'Success', anPct(t.success_rate), t.decided ? esc(t.finished) + ' of ' + esc(t.decided) + ' prints finished' : 'No finished or failed prints yet', t.decided ? esc(t.finished) + ' of ' + esc(t.decided) : 'No prints yet')
     + tile('Hours printing', 'Hours', anHours(t.hours), per == null ? '&nbsp;' : 'about ' + per.toFixed(1) + ' h per print', per == null ? '&nbsp;' : esc(per.toFixed(1)) + ' h per print')
-    + tile('Filament used', 'Filament', hiGrams(t.grams), pmEsc(mats.join(' · ')) || 'Nothing used yet', pmEsc(mats.slice(0, 2).join(' · ')) || 'Nothing yet')
+    + tile('Filament used', 'Filament', anEst(t.grams, t.grams_estimated),
+           t.grams_estimated > 0 ? esc(anEstNote(t.grams_estimated)) + (mats.length ? pmEsc(' · ' + mats.join(' · ')) : '') : pmEsc(mats.join(' · ')) || 'Nothing used yet',
+           t.grams_estimated > 0 ? esc('incl. \u2248 ' + hiGrams(t.grams_estimated) + ' estimated') : pmEsc(mats.slice(0, 2).join(' · ')) || 'Nothing yet')
     + tile('Filament cost', 'Cost', anMoney(t.filament_cost), anMoney(t.wasted_cost) + ' wasted on failures', anMoney(t.wasted_cost) + ' wasted')
     + tile('Cost per good part', 'Cost / part', anMoney(t.cost_per_good_part, 1),
            t.good_parts ? esc(t.good_parts) + ' good parts' + (t.parts_unknown_prints ? ' &middot; ' + esc(t.parts_unknown_prints) + ' prints counted as 1' : '') : 'No finished prints yet',
@@ -3443,24 +3462,25 @@ function anUptimeNote(st){
   return 'Online % is the share of the period each printer could be reached; time the Hub itself was off is not counted.';
 }
 function anPrintersHtml(st){
-  const rows = st.by_printer.map(p => `<div class="tr"><div class="first" title="${esc(p.printer)}"><b>${esc(p.printer)}</b></div>
+  const rows = st.by_printer.map(p => `<div class="tr" role="button" tabindex="0" data-act="anPrinter" data-p="${esc(p.printer)}" title="${esc('Show ' + p.printer + ' in detail')}"><div class="first"><b>${esc(p.printer)}</b></div>
       <div class="n" data-l="Prints">${esc(p.prints)}</div>
       <div class="n" data-l="Success">${anPct(p.success_rate)}</div>
       <div class="n" data-l="Hours">${anNum(p.hours, 1)}</div>
       <div class="n" data-l="Utilization">${anPct(p.utilization)}${p.utilization == null ? '' : anBar(p.utilization)}</div>
       <div class="n" data-l="Failed">${esc(p.failed)}</div>
-      <div class="n" data-l="Filament">${hiGrams(p.grams)}</div>
+      <div class="n" data-l="Filament"${p.grams_estimated > 0 ? ` title="${esc(anEstNote(p.grams_estimated))}"` : ''}>${anEst(p.grams, p.grams_estimated)}</div>
       <div class="n" data-l="Online">${p.online_pct == null ? '—' : esc(p.online_pct.toFixed(1)) + '%' + anBar(p.online_pct / 100)}</div></div>`).join('');
   return `<h2>Per printer <small>${esc(st.period === 'all' ? 'all time' : 'last ' + (AN_PERIODS.find(x => x[0] === st.period) || ['', st.period])[1])}</small></h2>
     <div class="at" style="--c:minmax(0,1.5fr) 58px 72px 64px 104px 58px 78px 108px"><div class="tr h"><div>Printer</div><div class="n">Prints</div><div class="n">Success</div><div class="n">Hours</div><div class="n">Utilization</div><div class="n">Failed</div><div class="n">Filament</div><div class="n">Online</div></div>${rows}</div>
-    <div class="an-note">Utilization is printing hours divided by the hours since the printer was first seen (within this period). ${esc(anUptimeNote(st))}</div>`;
+    <div class="an-note">Tap a printer to see its own prints. Utilization is printing hours divided by the hours since the printer was first seen (within this period). ${esc(anUptimeNote(st))}${st.totals.grams_estimated > 0 ? ' \u2248 marks filament that includes grams estimated from print time.' : ''}</div>`;
 }
 function anMaterialsHtml(st){
-  const rows = st.by_material.map(m => `<div class="tr"><div class="first" title="${esc(m.material)}"><b>${esc(m.material === '?' ? '(not recorded)' : m.material)}</b></div>
+  const names = m => (m.names || []).length > 1 || ((m.names || []).length === 1 && m.names[0].name !== m.material) ? m.names.map(n => n.name + ' ' + hiGrams(n.grams)).join(' · ') : '';
+  const rows = st.by_material.map(m => `<div class="tr"><div class="first" title="${esc(names(m) || m.material)}"><b>${esc(m.material === '?' ? '(not recorded)' : m.material)}</b>${names(m) ? `<small class="an-names">${esc(names(m))}</small>` : ''}</div>
       <div class="n" data-l="Prints">${esc(m.prints)}</div><div class="n" data-l="Success">${anPct(m.success_rate)}</div>
-      <div class="n" data-l="Used">${hiGrams(m.grams)}</div><div class="n" data-l="Cost">${anMoney(m.cost)}</div></div>`).join('');
+      <div class="n" data-l="Used"${m.grams_estimated > 0 ? ` title="${esc(anEstNote(m.grams_estimated))}"` : ''}>${anEst(m.grams, m.grams_estimated)}</div><div class="n" data-l="Cost">${anMoney(m.cost)}</div></div>`).join('');
   return `<h2>By material</h2>` + (rows ? `<div class="at" style="--c:minmax(0,1.3fr) 56px 72px 76px 84px"><div class="tr h"><div>Material</div><div class="n">Prints</div><div class="n">Success</div><div class="n">Used</div><div class="n">Cost</div></div>${rows}</div>
-    <div class="an-note">A multi-colour print is split by the filament list its file carries. Cost is filament only, at your Costs prices.</div>` : '<div class="an-note">No material recorded in this period.</div>');
+    <div class="an-note">Similar filaments are grouped (PETG-HF counts as PETG); the exact names are under each family. A multi-colour print is split by the filament list its file carries. Cost is filament only, at your Costs prices.${st.totals.grams_estimated > 0 ? ' \u2248 marks grams estimated from print time.' : ''}</div>` : '<div class="an-note">No material recorded in this period.</div>');
 }
 function anFilesHtml(st){
   const partsOf = f => f.parts ? esc(f.parts) + (f.parts_unknown_prints ? ' <small>+ ' + esc(f.parts_unknown_prints) + ' unknown</small>' : '') : (f.finished ? 'parts unknown' : '—');
@@ -3481,6 +3501,28 @@ function anFailuresHtml(st){
     <div>${files ? `<div class="at" style="--c:minmax(0,1.6fr) 54px 70px 64px"><div class="tr h"><div>Files that fail most</div><div class="n">Failed</div><div class="n">Of prints</div><div class="n">Rate</div></div>${files}</div>` : ''}</div></div>
     ${st.totals.unknown ? `<div class="an-note">${esc(st.totals.unknown)} more ended with an unknown outcome (the Hub never saw them end); they are not counted in the success rate.</div>` : ''}`;
 }
+const AN_RESULT = { finished:'\u2714 Finished', failed:'\u2716 Failed', cancelled:'\u25a0 Cancelled', running:'\u25cf Running', unknown:'? Unknown outcome' };
+function anRecentHtml(st){
+  const jobs = st.recent_jobs || [];
+  const rows = jobs.map(r => `<div class="tr"><div class="first" title="${esc(r.file)}"><b>${esc(r.file)}</b></div>
+      <div data-l="When">${esc(hiWhen(r.ts))}</div>
+      <div data-l="Result"${r.reason ? ` title="${esc(r.reason)}"` : ''}>${esc(AN_RESULT[r.result] || r.result_word || r.result)}</div>
+      <div class="n" data-l="Time">${anHours(r.hours)}</div>
+      <div class="n" data-l="Filament"${r.estimated ? ' title="Estimated from print time"' : ''}>${r.grams == null ? '\u2014' : (r.estimated ? '\u2248\u00a0' : '') + hiGrams(r.grams)}</div></div>`).join('');
+  return `<h2>Recent prints <small>${jobs.length >= 50 ? 'the newest 50, newest first' : 'newest first'}</small></h2>` + (rows
+    ? `<div class="at" style="--c:minmax(0,1.6fr) 118px 130px 70px 92px"><div class="tr h"><div>File</div><div>When</div><div>Result</div><div class="n">Time</div><div class="n">Filament</div></div>${rows}</div>${jobs.some(r => r.estimated) ? '<div class="an-note">\u2248 means the grams are estimated from print time.</div>' : ''}`
+    : '<div class="an-note">No prints in this period.</div>');
+}
+function anDetailHtml(st){
+  const per = st.period === 'all' ? 'all time' : 'last ' + (AN_PERIODS.find(x => x[0] === st.period) || ['', st.period])[1];
+  const head = `<h2 class="an-dh">${esc(AN.printer)} <small>${esc(per)}</small></h2>`;
+  if(st.empty) return head + `<div class="an-empty">No prints on ${esc(AN.printer)} in this period &mdash; try a longer period, or go Back.</div>`;
+  const sec = h => L5 ? `<div>${h}</div>` : `<div class="an-sec">${h}</div>`;
+  const hasFail = st.failures.failed_or_cancelled || st.totals.unknown;
+  const rest = `<div class="an-grid">${sec(anMaterialsHtml(st))}${hasFail ? sec(anFailuresHtml(st)) : ''}</div>`;
+  const inner = sec(anRecentHtml(st)) + rest;
+  return head + anTiles(st) + (L5 ? `<div class="an-panel">${inner}</div>` : inner);
+}
 const AN_PANELS = { trend:'trend', printers:'printers', materials:'materials', failures:'failures', files:'files' };
 function anEmptyHtml(){
   const everything = AN.period === 'all' && !AN.group;
@@ -3490,7 +3532,8 @@ function anRender(){
   const st = AN.st; if(!st) return;
   const body = $('an-body'), w = Math.max(260, Math.floor(body.clientWidth) - 26);
   let html;
-  if(st.empty) html = anEmptyHtml();
+  if(AN.printer) html = anDetailHtml(st);
+  else if(st.empty) html = anEmptyHtml();
   else if(L5){
     const tab = AN_TABS.some(t => t[0] === AN.tab) ? AN.tab : 'trend';
     const tabs = AN_TABS.map(([k, l]) => `<button type="button" role="tab" data-act="anTab" data-t="${k}" aria-selected="${tab === k}">${tab === k ? '✓ ' : ''}${l}</button>`).join('');
@@ -3509,6 +3552,11 @@ function anRender(){
   body.scrollTop = keep;
   if(L5){ const nb = body.querySelector('.an-panel'); if(nb) nb.scrollTop = keepP; }
 }
+document.addEventListener('keydown', e => {       // a printer row opens with Enter / Space; Escape goes Back from the drill-down
+  const t = e.target;
+  if((e.key === 'Enter' || e.key === ' ') && t && t.matches && t.matches('#an-body .tr[data-act="anPrinter"]')){ e.preventDefault(); t.click(); }
+  else if(e.key === 'Escape' && AN.printer && $('analytics').classList.contains('on') && !$('modal').classList.contains('on')) anBack();
+});
 let anResizeT = null;
 window.addEventListener('resize', () => { clearTimeout(anResizeT); anResizeT = setTimeout(() => { if($('analytics').classList.contains('on') && AN.st){ AN.sig = ''; anRender(); } }, 150); });
 
@@ -3547,6 +3595,8 @@ function anMore(){
   $('modal').classList.add('on');
 }
 const AN_ACTIONS = {
+  anPrinter: b => anDrill(b.dataset.p),
+  anBack: () => anBack(),
   anMore: () => anMore(),
   anCsv:  () => anSaveCsv(),
   anTab:  b => { AN.tab = b.dataset.t; AN.sig = ''; anRender(); },

@@ -54,8 +54,11 @@ def period_seconds(period):
 
 # ============================================================================ SQL
 
+JUNK_SQL = "NOT ((file IS NULL OR file = '') AND started_at IS NULL)"       # a row with no file name and no start: noise, never counted
+
+
 def _window_sql(since, printer):
-    where, args = [], []
+    where, args = [JUNK_SQL], []          # junk rows are filtered, never deleted
     if since is not None:             # = History's COALESCE(ended_at, started_at) >= ?, written so SQLite can use the ended_at index
         where.append("(ended_at >= ? OR (ended_at IS NULL AND started_at >= ?))")
         args.extend([since, since])
@@ -70,12 +73,13 @@ def _with_j(window_sql):
     """The CTE every query starts from: the window's rows with the derived columns (outcome `st`, progress `fr`,
     grams `g`, hours `h`) computed once, by the same rules as costs.py."""
     return (
-        "WITH j AS (SELECT id, printer, LOWER(printer) AS pk, file, file_key, material, filaments, error, parts, "
+        "WITH j AS (SELECT id, printer, LOWER(printer) AS pk, file, file_key, material, filaments, error, parts, grams_src AS gsrc, "
         "  COALESCE(ended_at, started_at) AS ts, "
         "  CASE WHEN result='running' OR ended_at IS NULL THEN 'running' "
         "       WHEN result IN ('finished','failed','cancelled') THEN result ELSE 'unknown' END AS st, "
         "  fr, "
         "  CASE WHEN grams_est IS NULL OR fr IS NULL THEN NULL ELSE grams_est * fr END AS g, "
+        "  CASE WHEN grams_est IS NULL OR fr IS NULL OR grams_src IS NOT 'estimate' THEN 0 ELSE grams_est * fr END AS ge, "
         "  CASE WHEN duration_s IS NOT NULL AND duration_s >= 0 AND duration_s <= %d "
         "            AND NOT (est_seconds IS NOT NULL AND est_seconds > 0 AND duration_s > MAX(est_seconds * 10, est_seconds + 86400)) "
         "       THEN duration_s / 3600.0 "
@@ -108,15 +112,15 @@ _MIX_JSON = (
     "             json_extract(e.value,'$.used_g') AS u "
     "      FROM d, json_each(CASE WHEN json_valid(d.filaments) AND json_type(d.filaments)='array' THEN d.filaments ELSE '[]' END) e), "
     "c AS (SELECT id, COUNT(*) AS n, COUNT(u) AS nu, SUM(u) AS su FROM f GROUP BY id), "
-    "mix AS (SELECT d.pk AS pk, d.st AS st, f.t AS t, d.g * f.u / c.su AS gg FROM d JOIN f ON f.id = d.id JOIN c ON c.id = d.id "
+    "mix AS (SELECT d.pk AS pk, d.st AS st, f.t AS t, d.g * f.u / c.su AS gg, d.ge * f.u / c.su AS ee FROM d JOIN f ON f.id = d.id JOIN c ON c.id = d.id "
     "          WHERE c.n > 0 AND c.n = c.nu AND c.su > 0 "
     "        UNION ALL "
-    "        SELECT d.pk, d.st, UPPER(COALESCE(NULLIF(d.material,''), '?')), d.g FROM d LEFT JOIN c ON c.id = d.id "
+    "        SELECT d.pk, d.st, UPPER(COALESCE(NULLIF(d.material,''), '?')), d.g, d.ge FROM d LEFT JOIN c ON c.id = d.id "
     "          WHERE c.id IS NULL OR NOT (c.n > 0 AND c.n = c.nu AND c.su > 0)) "
-    "SELECT pk, st, t, SUM(gg) AS g FROM mix GROUP BY pk, st, t")
+    "SELECT pk, st, t, SUM(gg) AS g, SUM(ee) AS ge FROM mix GROUP BY pk, st, t")
 _MIX_PLAIN = (
     ", d AS (SELECT * FROM j WHERE st IN ('finished','failed','cancelled') AND g IS NOT NULL) "
-    "SELECT pk, st, UPPER(COALESCE(NULLIF(material,''), '?')) AS t, SUM(g) AS g FROM d GROUP BY pk, st, t")
+    "SELECT pk, st, UPPER(COALESCE(NULLIF(material,''), '?')) AS t, SUM(g) AS g, SUM(ge) AS ge FROM d GROUP BY pk, st, t")
 
 _COUNTS = ("SUM(st='finished') AS fin, SUM(st='failed') AS fail, SUM(st='cancelled') AS canc, "
            "SUM(st='unknown') AS unk, SUM(st='running') AS run, COUNT(*) AS n")
@@ -140,6 +144,7 @@ def _by_printer_rows(jl, base, args):
     return jl._q(base + "SELECT pk, printer, MAX(ts) AS last_ts, " + _COUNTS + ", "
                  "SUM(CASE WHEN st IN ('finished','failed','cancelled') THEN COALESCE(h, 0) END) AS hours, "
                  "SUM(CASE WHEN st IN ('finished','failed','cancelled') THEN COALESCE(g, 0) END) AS grams, "
+                 "SUM(CASE WHEN st IN ('finished','failed','cancelled') THEN COALESCE(ge, 0) END) AS grams_est, "
                  "SUM(CASE WHEN st = 'finished' THEN COALESCE(NULLIF(parts, 0), 1) END) AS good_parts "
                  "FROM j GROUP BY pk", tuple(args))
 
@@ -260,10 +265,56 @@ def _names_filter(printer):
     return {str(p).lower() for p in printer if p}
 
 
-def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printers=None) -> dict:
+RECENT_JOBS = 50
+RESULT_WORDS = {"finished": "Finished", "failed": "Failed", "cancelled": "Cancelled", "running": "Running", "unknown": "Unknown outcome"}
+
+
+def _recent_rows(jl, base, args, limit):
+    """The newest prints of the window (newest first) for the printer drill-down: file, when, result in words, hours, grams."""
+    limit = max(1, min(int(limit or RECENT_JOBS), 200))
+    rows = jl._q(base + "SELECT id, printer, file, file_key, ts, st, g, h, gsrc, error FROM j ORDER BY ts DESC, id DESC LIMIT ?",
+                 tuple(args) + (limit,))
+    rmap = jl._renames_map()
+    out = []
+    for r in rows:
+        name = r["file"]
+        if rmap:
+            key, new_name = jl._canonical(r["printer"], r["file_key"] or _costs.file_key(r["file"]), rmap)
+            name = new_name or name
+        decided = r["st"] in DECIDED
+        out.append({"id": r["id"], "printer": r["printer"], "file": _costs.file_label(name) or "(unnamed)", "ts": r["ts"], "ts_iso": jl._iso(r["ts"]),
+                    "result": r["st"], "result_word": RESULT_WORDS.get(r["st"], r["st"]),
+                    "hours": round(r["h"], 3) if decided and r["h"] is not None else None,
+                    "grams": round(r["g"], 1) if decided and r["g"] is not None else None,
+                    "estimated": bool(decided and r["g"] is not None and r["gsrc"] == "estimate"),
+                    "reason": (" ".join(str(r["error"] or "").split())[:90] or None) if r["st"] in _FAIL else None})
+    return out
+
+
+def _families(exact):
+    """exact material rows -> one row per family, biggest first. `exact` = {name: {prints, finished, failed, grams, est, cost}}."""
+    fam = {}
+    for name, e in exact.items():
+        f = fam.setdefault(_costs.material_family(name), {"prints": 0, "finished": 0, "failed": 0, "grams": 0.0, "est": 0.0, "cost": 0.0, "names": {}})
+        for k in ("prints", "finished", "failed", "grams", "est", "cost"):
+            f[k] += e[k]
+        if e["grams"] > 0:
+            f["names"][name] = f["names"].get(name, 0.0) + e["grams"]
+    out = []
+    for fname in sorted(fam, key=lambda k: (-fam[k]["grams"], k)):
+        f = fam[fname]
+        out.append({"material": fname, "prints": f["prints"], "finished": f["finished"], "failed": f["failed"],
+                    "success_rate": _rate(f["finished"], f["finished"] + f["failed"]), "grams": round(f["grams"], 1),
+                    "grams_estimated": round(f["est"], 1), "cost": round(f["cost"], 2),
+                    "names": [{"name": n, "grams": round(g, 1)} for n, g in sorted(f["names"].items(), key=lambda x: (-x[1], x[0]))]})
+    return out
+
+
+def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printers=None, recent=0) -> dict:
     """Everything the Analytics page shows, for the trailing `period` and an optional printer filter (as JobLog:
     a name, a list of names, or None). `known_printers` = every printer the Hub has, so one that has not printed
-    in the period still gets a row. See the module docstring for the rules."""
+    in the period still gets a row. `recent` > 0 (the printer drill-down) adds `recent_jobs`: that many newest prints, newest first.
+    See the module docstring for the rules."""
     secs = period_seconds(period)
     now = jl.clock() if now is None else now
     since = None if secs is None else now - secs
@@ -279,7 +330,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
     reason_rows = _reason_rows(jl, base, wargs)
 
     # ---- cost: grams by (printer, outcome, material) x price
-    cost_by_printer, cost_by_mat, grams_by_mat = {}, {}, {}
+    cost_by_printer, cost_by_mat, grams_by_mat, est_by_mat = {}, {}, {}, {}
     good_cost = fail_cost = 0.0
     for r in grams_rows:
         g = _f(r["g"])
@@ -287,6 +338,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
         cost_by_printer[r["pk"]] = cost_by_printer.get(r["pk"], 0.0) + c
         cost_by_mat[r["t"]] = cost_by_mat.get(r["t"], 0.0) + c
         grams_by_mat[r["t"]] = grams_by_mat.get(r["t"], 0.0) + g
+        est_by_mat[r["t"]] = est_by_mat.get(r["t"], 0.0) + _f(r["ge"])
         if r["st"] == "finished":
             good_cost += c
         else:
@@ -298,7 +350,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
     up = uptime.report(since, now, names_f) if uptime is not None else {"first_t": None, "printers": {}}
 
     # ---- per printer
-    rows, tot = {}, {"fin": 0, "fail": 0, "canc": 0, "unk": 0, "run": 0, "n": 0, "hours": 0.0, "grams": 0.0, "good_parts": 0}
+    rows, tot = {}, {"fin": 0, "fail": 0, "canc": 0, "unk": 0, "run": 0, "n": 0, "hours": 0.0, "grams": 0.0, "est": 0.0, "good_parts": 0}
     display = {}
     for r in prn:
         pk = r["pk"]
@@ -308,6 +360,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
             tot[k] += _i(r[k])
         tot["hours"] += _f(r["hours"])
         tot["grams"] += _f(r["grams"])
+        tot["est"] += _f(r["grams_est"])
     for n in known_printers or []:
         if names_f is None or str(n).lower() in names_f:
             display.setdefault(str(n).lower(), str(n))
@@ -336,20 +389,19 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
             "printer": display[pk], "prints": _i(r["n"]) if r else 0, "finished": fin, "failed": fail + canc,
             "success_rate": _rate(fin, decided), "hours": round(hours, 2),
             "utilization": round(min(1.0, hours / span_h), 4) if span_h >= 1.0 else None,
-            "grams": round(_f(r["grams"]), 1) if r else 0.0, "cost": round(cost_by_printer.get(pk, 0.0), 2),
+            "grams": round(_f(r["grams"]), 1) if r else 0.0,
+            "grams_estimated": round(_f(r["grams_est"]), 1) if r else 0.0, "cost": round(cost_by_printer.get(pk, 0.0), 2),
             "online_pct": online_pct, "observed_h": round(u["observed_s"] / 3600.0, 1) if u else 0.0})
 
-    # ---- per material
-    mats = {}
+    # ---- per material: one row per FAMILY (PETG-HF counts under PETG), the exact names kept for the tooltip
+    exact = {}
     for r in mat_rows:
-        mats[r["m"]] = r
-    by_material = []
-    for m in sorted(set(mats) | set(grams_by_mat), key=lambda k: (-grams_by_mat.get(k, 0.0), k)):
-        r = mats.get(m)
-        fin, fail, canc = (_i(r["fin"]), _i(r["fail"]), _i(r["canc"])) if r else (0, 0, 0)
-        by_material.append({"material": m, "prints": _i(r["n"]) if r else 0, "finished": fin, "failed": fail + canc,
-                            "success_rate": _rate(fin, fin + fail + canc), "grams": round(grams_by_mat.get(m, 0.0), 1),
-                            "cost": round(cost_by_mat.get(m, 0.0), 2)})
+        fin, fail, canc = _i(r["fin"]), _i(r["fail"]), _i(r["canc"])
+        exact[r["m"]] = {"prints": _i(r["n"]), "finished": fin, "failed": fail + canc, "grams": 0.0, "est": 0.0, "cost": 0.0}
+    for m in grams_by_mat:
+        e = exact.setdefault(m, {"prints": 0, "finished": 0, "failed": 0, "grams": 0.0, "est": 0.0, "cost": 0.0})
+        e["grams"], e["est"], e["cost"] = grams_by_mat[m], est_by_mat.get(m, 0.0), cost_by_mat.get(m, 0.0)
+    by_material = _families(exact)
 
     # ---- files
     files = _fold_files(jl, file_rows)
@@ -372,7 +424,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
         first_ts = jl._q("SELECT MIN(COALESCE(started_at, ended_at)) AS f FROM jobs" + where, tuple(wargs))[0]["f"]
     trend = _trend(jl, base, wargs, since, now, first_ts)
 
-    return {
+    out = {
         "period": str(period or "30d").strip().lower(), "since": since, "until": now,
         "since_iso": jl._iso(since), "until_iso": jl._iso(now), "tz": str(getattr(jl.tz, "key", None) or jl.tz),
         "currency": rates.currency, "cost_basis": "filament",
@@ -381,6 +433,7 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
             "prints": tot["n"], "finished": tot["fin"], "failed": tot["fail"], "cancelled": tot["canc"],
             "unknown": tot["unk"], "running": tot["run"], "decided": decided, "success_rate": _rate(tot["fin"], decided),
             "hours": round(tot["hours"], 2), "grams": round(tot["grams"], 1), "filament_kg": round(tot["grams"] / 1000.0, 3),
+            "grams_estimated": round(tot["est"], 1),
             "filament_cost": round(total_cost, 2), "wasted_cost": round(fail_cost, 2), "good_parts": good_parts,
             "parts_unknown_prints": parts_unknown,
             "cost_per_good_part": round(total_cost / good_parts, 4) if good_parts else None},
@@ -398,3 +451,6 @@ def summary(jl, uptime=None, period="30d", printer=None, now=None, known_printer
                    "partial": up["first_t"] is None or (since is not None and up["first_t"] > since + 3600)
                    or (since is None and first_ts is not None and up["first_t"] > first_ts + 3600)},
     }
+    if recent and recent > 0:
+        out["recent_jobs"] = _recent_rows(jl, base, wargs, recent)
+    return out
