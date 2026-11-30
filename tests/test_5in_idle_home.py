@@ -34,7 +34,7 @@ def js_function(name):
 
 HARNESS = r"""
 const S = %(state)s;
-const L5 = S.l5, CAM_IDLE_MS = 600000;
+const L5 = S.l5, KIOSK = S.l5, CAM_IDLE_MS = 600000;   // KIOSK = any wall screen (5-inch or 10-inch ?kiosk=1, 2026-11-30)
 const CAM = {last: Date.now() - S.idle_ms, full: S.full, paused: S.paused};
 const PT = {stat: {textContent: 'x'}};
 const FC = {items: {a: {stat: {textContent: 'Paused'}}}};

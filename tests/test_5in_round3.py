@@ -382,5 +382,5 @@ def test_5in_fleet_stills_never_idle_pause():
     html = (pathlib.Path(__file__).resolve().parents[1] / "app" / "dashboard.html").read_text()
     body = html[html.index("function camIdleCheck(){"):]
     body = body[:body.index("\n}\n")]
-    assert re.search(r"if\(L5 && !CAM\.full && \$\('home'\)\.classList\.contains\('on'\)\) return false;", body)
-    assert body.index("return false;   // 5-inch") < body.index("CAM.paused = true")
+    assert re.search(r"if\(KIOSK && !CAM\.full && \$\('home'\)\.classList\.contains\('on'\)\) return false;", body)
+    assert body.index("return false;   // a wall screen") < body.index("CAM.paused = true")

@@ -9733,7 +9733,7 @@ function camWhy(T, token){
 // Nobody has touched the display for CAM_IDLE_MS: stop fetching, say so in words.
 function camIdleCheck(){
   if(Date.now() - CAM.last <= CAM_IDLE_MS) return false;
-  if(L5 && !CAM.full && $('home').classList.contains('on')) return false;   // 5-inch wall screen: nobody touches it, so fleet stills keep refreshing (its pause note is hidden there)
+  if(KIOSK && !CAM.full && $('home').classList.contains('on')) return false;   // a wall screen (5-inch or the 10-inch ?kiosk=1): nobody touches it, so fleet stills keep refreshing (owner 2026-11-30)
   CAM.paused = true;
   if(CAM.full) camCloseFull();
   PT.stat.textContent = 'Paused — no activity. Touch the screen to resume.';
@@ -9940,11 +9940,11 @@ function camActivity(){
 ['pointerdown','keydown','touchstart','mousemove'].forEach(ev =>
   document.addEventListener(ev, camActivity, {passive:true}));
 
-// 5-inch wall screen: nobody touches it, so a screen left anywhere but the fleet would sit there with its pictures paused
-// (and the 5-inch hides the pause note) - after CAM_IDLE_MS with no touch, go back to the fleet and let its stills run again.
+// Wall screens (5-inch, and the 10-inch ?kiosk=1 since 2026-11-30): nobody touches them, so a screen left anywhere but the fleet would sit there
+// with its pictures paused - after CAM_IDLE_MS with no touch, go back to the fleet and let its stills run again.
 // Never while the pop-up (#modal: Controls, Change filament, confirms, Add / Edit) or the first-run screen is open - those stay put.
 function l5HomeCheck(){
-  if(!L5 || !visible()) return false;
+  if(!KIOSK || !visible()) return false;
   if(Date.now() - CAM.last <= CAM_IDLE_MS) return false;
   if($('home').classList.contains('on') && !CAM.full && !CAM.paused) return false;
   if($('modal').classList.contains('on') || $('firstrun').classList.contains('on')) return false;
