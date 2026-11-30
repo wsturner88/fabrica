@@ -777,7 +777,7 @@ window.__stubs.push((u, m, init) => {
   if(u === '/api/groups') return J([]);
   if(u === '/api/printers') return J({printers: [prn]});
   if(u.startsWith('/api/printer-types')) return J(SCHEMA);
-  if(/\/snapshot$/.test(u)) return new Response(blob, {status: 200, headers: {'Content-Type': 'image/jpeg'}});
+  if(/\/snapshot(\?|$)/.test(u)) return new Response(blob, {status: 200, headers: {'Content-Type': 'image/jpeg'}});
   if(/^\/api\/printers\/[^/]+$/.test(u) && m === 'PUT') return J({printer: prn, changed: ['detect_area']});
   return null;
 });

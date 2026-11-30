@@ -210,6 +210,26 @@ def record_jog_flip_y(rec) -> bool:
     return v is True or (isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on"))
 
 
+CAMERA_LINKS = ("local", "remote")
+
+
+def record_camera_link(rec) -> str:
+    """How the Hub reaches this printer's camera: "local" (same building / fast network, the default) or "remote" (over a
+    slow or metered link such as a VPN to another site: an idle printer gets one picture every few minutes, the camera's
+    small stream is used, and nothing is read while the printer is off). Read leniently."""
+    v = rec.get("camera_link") if isinstance(rec, dict) else None
+    return "remote" if isinstance(v, str) and v.strip().lower() == "remote" else "local"
+
+
+def _clean_camera_link(value) -> str:
+    v = value.strip().lower() if isinstance(value, str) else ("local" if value is None else None)
+    if v == "":
+        v = "local"
+    if v not in CAMERA_LINKS:
+        raise FleetError("'Camera link' must be local or remote.")
+    return v
+
+
 def record_profile_id(rec):
     """The printer profile id saved on a stored record, or None (= pick automatically). Read leniently."""
     v = rec.get("profile_id") if isinstance(rec, dict) else None
@@ -1217,11 +1237,12 @@ class FleetManager:
                 "added_at": rec.get("added_at"), "source": rec.get("source", "dashboard"),
                 "values": {k: v for k, v in plain.items()
                            if k not in ("name", "type", "added_at", "updated_at", "source", "groups", "detect_area", "jog_flip_y",
-                                        "profile_id", "profile_overrides")},
+                                        "profile_id", "profile_overrides", "camera_link")},
                 "profile": self.profile_block(rec),
                 "groups": record_groups(rec),
                 "detect_area": record_detect_area(rec),
                 "jog_flip_y": record_jog_flip_y(rec),
+                "camera_link": record_camera_link(rec),
                 "secrets": secrets,
                 "camera_url": camera_mod.redact_url(self.store.secret(rec["name"], "camera_url")),
                 "loaded": rec["name"].lower() in self.printers,
@@ -1502,11 +1523,11 @@ class FleetManager:
         return {"printer": self.public(self.store.get(vals["name"])), "test": result}
 
     def update(self, name, values, skip_test=False, force=False) -> dict:
-        """Edit a printer. `values` may carry "groups", "detect_area" (the spaghetti watch area) and / or "jog_flip_y" (the Controls
+        """Edit a printer. `values` may carry "groups", "detect_area" (the spaghetti watch area), "camera_link" (local / remote) and / or "jog_flip_y" (the Controls
         jog pad shows Y- on top): such an edit never probes, never disconnects and is allowed while the printer is printing (a label
         and a display setting, not connection settings)."""
         values = dict(values) if isinstance(values, dict) else {}
-        meta = {k: values.pop(k) for k in ("groups", "detect_area", "jog_flip_y", "profile_id", "profile_overrides") if k in values}
+        meta = {k: values.pop(k) for k in ("groups", "detect_area", "jog_flip_y", "profile_id", "profile_overrides", "camera_link") if k in values}
         if not meta:
             return self._update_connection(name, values, skip_test, force)
         rec = self.store.get(name)
@@ -1515,6 +1536,7 @@ class FleetManager:
         groups = normalize_groups(meta["groups"], self.store.group_spellings(skip=rec["name"])) if "groups" in meta else None
         area = _clean_detect_area(meta["detect_area"]) if "detect_area" in meta else None   # bad input: nothing changes
         flip = _clean_flip_y(meta["jog_flip_y"]) if "jog_flip_y" in meta else None
+        link = _clean_camera_link(meta["camera_link"]) if "camera_link" in meta else None
         pid = self._clean_profile_id(rec, meta["profile_id"]) if "profile_id" in meta else None
         pov = _clean_profile_overrides(meta["profile_overrides"]) if "profile_overrides" in meta else None
         if set(values) - {"name"}:
@@ -1530,6 +1552,10 @@ class FleetManager:
             self.store.update(rec["name"], {"jog_flip_y": True if flip else None})        # off = the default: nothing stored
             res = {**res, "printer": self.public(self.store.get(rec["name"])), "changed": sorted({*res.get("changed", []), "jog_flip_y"})}
             self.log(f"[fleet] '{rec['name']}': Controls jog pad Y " + ("flipped (Y- on top)" if flip else "normal (Y+ on top)"))
+        if link is not None and link != record_camera_link(self.store.get(rec["name"])):
+            self.store.update(rec["name"], {"camera_link": "remote" if link == "remote" else None})   # local = the default: nothing stored
+            res = {**res, "printer": self.public(self.store.get(rec["name"])), "changed": sorted({*res.get("changed", []), "camera_link"})}
+            self.log(f"[fleet] '{rec['name']}': camera link now {link}")
         now = self.store.get(rec["name"])
         for key, new, same, what in (("profile_id", pid, record_profile_id(now) == pid, "printer profile"),
                                      ("profile_overrides", pov, pov is not None and record_profile_overrides(now) == pov,

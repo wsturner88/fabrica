@@ -32,6 +32,10 @@ BEFORE = {"desktop": 471, "kiosk": 413, "phone": 472}
 DRIVER = PRE + r"""
 // the picture loader reports a fresh frame at once (a stub with no network): the card's update time is then set by the page's own code
 window.Image = class { constructor(){ this.onload = null; this.onerror = null; this._s = ''; } set src(v){ this._s = v; setTimeout(() => { if(this.onload) this.onload(); }, 5); } get src(){ return this._s; } };
+// the loader reads the picture with fetch (to learn when it was taken, X-Picture-Time): answer every /snapshot with a tiny JPEG
+{ const f0 = window.fetch; window.fetch = (u, o) => /\/snapshot(\?|$)/.test(String(u))
+    ? Promise.resolve(new Response(new Blob([new Uint8Array([255, 216, 255, 217])], {type: 'image/jpeg'}), {status: 200, headers: {'Content-Type': 'image/jpeg'}}))
+    : f0(u, o); }
 FLEET = [mk('P1S', ['Home'], 'RUNNING', 7, 'VAULT Stack 1 - P1S_VAULT - 03 Drawer Shell 1F - 1x', {camera: true, remaining_min: 580, layer: '13/1150', nozzle_target_c: 220, bed_target_c: 58, nozzle_c: 220, bed_c: 58}),
   mk('MK4', ['Home'], 'RUNNING', 19, 'Phone Stand - MK4_0.4n_0.2mm_PETG_5h48m', {camera: true, kind: 'prusalink', remaining_min: 297, layer: '', job_materials: ['PETG']}),
   mk('Plain', ['Home'], 'RUNNING', 33, 'No material known.gcode', {camera: true, kind: 'moonraker', remaining_min: 61, layer: ''}),

@@ -329,6 +329,12 @@ SCHEMA = [
          _field("live_max_min", "Live view limit (minutes)", "int", 30,
                 "A live camera view stops by itself after this long, to spare the printer.",
                 min=1, max=480, unit="min"),
+         _field("remote_idle_min", "Remote printers: idle picture (minutes)", "int", 10,
+                "For printers whose camera link is Remote (Edit printer > Camera): while such a printer is on but not "
+                "printing, its picture is renewed only this often - the camera is opened for one picture and closed "
+                "again. Printing printers keep their normal pictures for the spaghetti watch; a printer that is off is "
+                "not read at all.",
+                min=1, max=240, unit="min"),
      ]},
 
     {"id": "costs", "label": "Costs", "group": "hub",

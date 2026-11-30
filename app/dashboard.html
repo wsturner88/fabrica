@@ -1974,6 +1974,7 @@ const PM_ACTIONS = {
   pmTip:      () => { const t = $('ps-tipbox'); if(t) t.hidden = !t.hidden; },
   pmCamOwn:   () => { const el = $('pm-f-camera_url'); if(el){ el.value = ''; pmCamInput(); } },
   psJog:      b => { const s = $('pm-f-jog_flip_y'); if(s){ s.value = b.dataset.v === '1' ? '1' : ''; pmDirty(); } },
+  psLink:     b => { const s = $('ps-link-val'); if(s){ s.value = b.dataset.v === 'remote' ? 'remote' : 'local'; psLinkSync(); pmDirty(); } },
   psStep1:    () => { if(!PM.editName) pmAddStart(); },
   pfOpen:     b => { PF.open = PF.open === b.dataset.k ? '' : b.dataset.k; pfRender(); },
   pfSet:      b => pfSetRaw(b.dataset.k, b.dataset.v),
@@ -2416,6 +2417,20 @@ function psJogCard(existing, draft){
     '<button type="button" class="ps-pk" data-act="psJog" data-v="1" aria-pressed="' + (flip ? 'true' : 'false') + '">' + PS_JOG(flip, '', '', 'Y−') + '<div><b>Top = front</b><span>If it feels backwards</span></div></button></div></div>';
 }
 
+// the camera link choice (Edit only): Local = pictures as usual, Remote = a slow / metered link (another site over the VPN) - the Hub then
+// renews an idle printer's picture only every few minutes, uses the camera's small stream and reads nothing while the printer is off.
+// A display setting like the jog ring: saved without a printer test, also while printing.
+function psLinkSync(){
+  const s = $('ps-link-val'); if(!s) return;
+  document.querySelectorAll('[data-act="psLink"]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === s.value ? 'true' : 'false'));
+}
+function psLinkCard(existing, draft){
+  const remote = (draft && 'camera_link' in draft ? draft.camera_link : existing.camera_link) === 'remote';
+  return '<div class="pm-field" id="ps-link"><label>Where is this printer?</label><input type="hidden" id="ps-link-val" value="' + (remote ? 'remote' : 'local') + '">' +
+    '<div class="ps-pick"><button type="button" class="ps-pk" data-act="psLink" data-v="local" aria-pressed="' + (remote ? 'false' : 'true') + '"><span aria-hidden="true" style="font-size:22px;color:inherit">\u{1F3E2}</span><div><b>Local</b><span>Same building as the Hub: pictures as usual</span></div></button>' +
+    '<button type="button" class="ps-pk" data-act="psLink" data-v="remote" aria-pressed="' + (remote ? 'true' : 'false') + '"><span aria-hidden="true" style="font-size:22px;color:inherit">\u{1F3E0}</span><div><b>Remote</b><span>Another site: idle picture every ' + esc(String(PREFS.remote_idle_min || 10)) + ' min, small stream, none when off</span></div></button></div></div>';
+}
+
 // ---- the Camera section of the form (every printer type): the address, example chips, "Test camera" with a picture. Edit adds the live picture + the watch area.
 const PM_CAM_CHIPS = [
   {label:'Tapo / Reolink',   tpl:'rtsp://user:password@<camera IP>:554/stream1', sel:'user:password'},
@@ -2476,7 +2491,7 @@ function pmForm(typeKey, existing, draft){
   dwInit(existing, draft);
   const advOpen = adv.some(advSet);
   const fields = conn.map(f => pmField(f, valOf(f), existing)).join('');
-  const camHtml = camF ? pmCameraHtml(camF, valOf(camF), !!existing, existing ? dwFieldHtml(existing) : '') : '';
+  const camHtml = camF ? pmCameraHtml(camF, valOf(camF), !!existing, existing ? psLinkCard(existing, draft) + dwFieldHtml(existing) : '') : '';
   const sum = more.filter(f => !(f.type === 'password' || f.secret) && String(valOf(f) || '').trim()).map(f => f.label + ': ' + valOf(f)).join(' · ');
   const moreHtml = `<div class="cs-panel pm-more" id="ps-more"><div class="ps-morehead"><div class="cs-lbl"><span aria-hidden="true">⋯</span> More</div><span class="ps-sum" id="ps-sum">${advOpen ? '' : esc(sum)}</span>
       <button type="button" class="linkbtn pm-more-btn" id="pm-more-btn" onclick="pmMoreToggle()" aria-expanded="${advOpen}" aria-controls="pm-more-body">${advOpen ? 'Fewer options ▾' : 'More options ▸'}</button></div>
@@ -2528,8 +2543,9 @@ function pmForm(typeKey, existing, draft){
   form.addEventListener('change', e => { const t = e.target; if(t.dataset && t.dataset.pf) pfInput(t); else if(t.id === 'pm-profile') pfPick(t.value); });
   form.addEventListener('input', e => { if(e.target.dataset && e.target.dataset.pfs) pfSensLabel(e.target); });
   form.addEventListener('focusin', e => { if(!existing){ PM.stepCam = !!e.target.closest('#pm-camsec'); psStepAuto(); } });
-  pgRender(); dwWire(); pfRender(); psJogSync();
+  pgRender(); dwWire(); pfRender(); psJogSync(); psLinkSync();
   PM.baseFlip = !!(existing && existing.jog_flip_y);
+  PM.baseLink = (existing && existing.camera_link === 'remote') ? 'remote' : 'local';
   PM.base = pmValues(); PM.baseGroups = pmGroupsKey(); PM.baseArea = dwKey(DW.area); PM.testSig = null;
   if(existing){ const img = document.querySelector('#ps-cam img'); if(img) img.style.transform = camFlip(DW.ori); pfLightLoad(existing.name); }
   pmGuardAll();
@@ -2554,6 +2570,8 @@ function pmChanges(){
   });
   const fl = $('pm-f-jog_flip_y');
   if(fl && (fl.value === '1') !== !!PM.baseFlip) all.push('jog_flip_y');      // a display setting: never needs a connection test
+  const lk = $('ps-link-val');
+  if(lk && lk.value !== (PM.baseLink || 'local')) all.push('camera_link');       // a camera setting: never needs a connection test
   const pend = $('pg-in');
   if(pmGroupsKey() !== PM.baseGroups || (pend && pend.value.trim())) all.push('groups');
   if(dwActive() && dwKey(DW.area) !== PM.baseArea) all.push('detect_area');       // the watch area is a detector setting: saves without a printer test
@@ -2588,7 +2606,7 @@ function pmResult(kind, label, text, hint, step, cam){
 function pmSync(){
   const busy = PM.testing || PM.saving, editing = !!PM.editName;
   if(!$('pm-save')) return;
-  psStepAuto(); psWatchSync(); psJogSync();
+  psStepAuto(); psWatchSync(); psJogSync(); psLinkSync();
   if(!editing){      // adding: test first, then Save printer (or Save without testing)
     $('pm-test').disabled = busy; $('pm-save').disabled = !PM.tested || busy; $('pm-save').classList.toggle('primary', PM.tested);
     if($('pm-skip')) $('pm-skip').disabled = busy;
@@ -2637,6 +2655,7 @@ async function pmSave(skip, force){
   pgAdd('', true);                   // a group name typed but not yet added is added now
   const editing = !!PM.editName, values = pmCollect(); values.groups = (PM.groups || []).slice();
   if(editing && $('pm-f-jog_flip_y')) values.jog_flip_y = $('pm-f-jog_flip_y').value === '1';
+  if(editing && $('ps-link-val')) values.camera_link = $('ps-link-val').value === 'remote' ? 'remote' : 'local';
   if(editing && dwActive()) values.detect_area = DW.area;          // {x,y,w,h} percent, or null = the whole picture
   PM.draft = values; PM.draftPf = {id:PF.id, ov:JSON.parse(JSON.stringify(PF.ov))};
   pmRemask();
@@ -3837,7 +3856,7 @@ async function dwLoad(){
   DW.tried = true;
   const cap = $('dw-cap'); if(cap){ cap.hidden = false; cap.textContent = 'Loading the camera picture…'; }
   try{
-    const r = await fetch('/api/printer/' + encodeURIComponent(DW.name) + '/snapshot', {cache:'no-store'});
+    const r = await fetch('/api/printer/' + encodeURIComponent(DW.name) + '/snapshot?fresh=1', {cache:'no-store'});
     if(!r.ok) throw new Error('no picture');
     const blob = await r.blob(), url = URL.createObjectURL(blob), img = new Image();
     await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('bad picture')); img.src = url; });
@@ -8911,6 +8930,7 @@ function applyPrefsFrom(doc){
   PREFS.tzSet = !!PREFS.timezone && !!src['general.timezone'] && src['general.timezone'] !== 'default';
   PREFS.datetime_format = v['general.datetime_format'] || 'iso';
   PREFS.fmtSet = !!src['general.datetime_format'] && src['general.datetime_format'] !== 'default';
+  PREFS.remote_idle_min = Number(v['camera.remote_idle_min']) || 10;
   const t = Number(v['camera.thumb_refresh_s']);
   if(t >= 1 && t <= 120 && t * 1000 !== CAM_REFRESH_MS){
     CAM_REFRESH_MS = t * 1000;
@@ -9563,34 +9583,57 @@ const PAUSED_TXT = 'Camera paused — tap to resume';
 
 // Load one still off-screen, then swap it into T.img: never a blank or broken frame.
 // T = {name, img, note, stat, token, shown}
+// Read with fetch (not a bare <img>) so the Hub's X-Picture-Time says when the picture was really taken: a Remote printer that is idle
+// gets a kept picture renewed only every few minutes, and its label must say "Picture from 9:12 AM", not the time it was fetched.
+// The printer screen's own tile asks for a fresh picture (?fresh=1): the person is looking at that printer now.
 function camLoad(T){
   // One request per camera at a time, and a camera that keeps failing is asked less and less often: a dead camera takes
   // ~8 s to give up on the Hub side, and a few of those in flight would use up the browser's connections to the Hub
   // (6 per host) so that Cancel waits behind them.
   if(T.pre && T.preToken === T.token && T.preName === T.name) return;
-  if(T.pre){ clearTimeout(T.guard); T.pre.onload = T.pre.onerror = null; T.pre.src = BLANK; T.pre = null; }
-  const token = ++T.token, pre = new Image();
+  if(T.pre){ clearTimeout(T.guard); try{ T.pre.abort(); }catch(e){} T.pre = null; }
+  const token = ++T.token, pre = new AbortController();
   T.pre = pre; T.preToken = token; T.preName = T.name;
   const settle = ok => { if(T.pre === pre) T.pre = null; T.fails = ok ? 0 : (T.fails || 0) + 1; };
-  const failed = ()=>{
-    settle(false);
+  let over = false;
+  const failed = why => {
+    if(over) return; over = true;
+    clearTimeout(guard); settle(false);
     if(token !== T.token) return;
+    if(why){
+      T.stat.textContent = 'Camera: ' + String(why).slice(0, 160);
+      if(!T.shown){ T.note.style.display = ''; T.note.textContent = 'Camera problem: ' + String(why).slice(0, 160); }
+      return;
+    }
     T.stat.textContent = T.shown ? 'No new picture since last update — retrying'
                                  : 'Camera not answering — retrying';
     if(!T.shown){ T.note.style.display = ''; T.note.textContent = 'No picture available yet.'; }
-    camWhy(T, token);
   };
-  const guard = T.guard = setTimeout(()=>{ pre.onload = pre.onerror = null; pre.src = BLANK; failed(); }, 15000);
-  pre.onload = ()=>{
-    clearTimeout(guard); settle(true);
-    if(token !== T.token) return;
-    T.img.src = pre.src; T.img.classList.add('has');
-    T.note.style.display = 'none'; T.shown = true;
-    T.stat.textContent = T === PT ? 'Updated ' + clockNow() : clockShort();      // a fleet card: a small "9:19 AM" on the picture's corner (the tooltip has the seconds)
-    if(T !== PT) T.stat.title = 'Updated ' + clockNow();
-  };
-  pre.onerror = ()=>{ clearTimeout(guard); failed(); };
-  pre.src = camUrl('snapshot', T.name) + '?t=' + Date.now();
+  const guard = T.guard = setTimeout(()=>{ try{ pre.abort(); }catch(e){} failed(); }, 15000);
+  fetch(camUrl('snapshot', T.name) + '?t=' + Date.now() + (T === PT ? '&fresh=1' : ''), {cache:'no-store', credentials:'same-origin', signal:pre.signal})
+    .then(async r => {
+      if(!r.ok){ let j = null; try{ j = await r.json(); }catch(e){} throw {why: j && j.error}; }
+      const at = (Number(r.headers.get('X-Picture-Time')) || 0) * 1000, blob = await r.blob();
+      if(!blob.size) throw {};
+      const url = URL.createObjectURL(blob), im = new Image();
+      im.onload = ()=>{
+        if(over){ URL.revokeObjectURL(url); return; }
+        over = true; clearTimeout(guard); settle(true);
+        if(token !== T.token){ URL.revokeObjectURL(url); return; }
+        const old = T.objUrl; T.objUrl = url;
+        T.img.src = url; T.img.classList.add('has');
+        if(old) setTimeout(() => URL.revokeObjectURL(old), 2000);
+        T.note.style.display = 'none'; T.shown = true;
+        const when = new Date(at > 0 ? Math.min(at, Date.now()) : Date.now()), old60 = at > 0 && Date.now() - at > 60000;
+        const hm = when.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}), hms = when.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', second:'2-digit'});
+        T.stat.textContent = T === PT ? (old60 ? 'Picture from ' + hms : 'Updated ' + clockNow())
+                                      : (old60 ? hm : clockShort());      // a fleet card: a small "9:19 AM" on the picture's corner (the tooltip has the seconds)
+        if(T !== PT) T.stat.title = old60 ? 'Picture from ' + hms : 'Updated ' + clockNow();
+      };
+      im.onerror = ()=>{ URL.revokeObjectURL(url); failed(); };
+      im.src = url;
+    })
+    .catch(e => { if(pre.signal.aborted && token !== T.token){ over = true; clearTimeout(guard); if(T.pre === pre) T.pre = null; return; } failed(e && e.why); });
 }
 
 // The Hub answers a camera it cannot reach with 503 + {"error": "..."}; an <img> cannot read that, so ask once more and show the reason in words.

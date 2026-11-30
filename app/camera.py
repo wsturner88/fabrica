@@ -54,6 +54,18 @@ BACKOFF_MIN, BACKOFF_MAX = 1.0, 30.0
 POLL_INTERVAL = 1.5                    # OctoPrint webcam: seconds between snapshot fetches
 
 
+def sub_stream_url(url: str) -> str:
+    """The camera's small second stream when it publishes one the usual way (Tapo / Reolink / many others:
+    .../stream1 is the full picture, .../stream2 the small one). Any other address is returned unchanged.
+    Used for printers marked Remote, where every byte crosses a slow or metered link."""
+    if not isinstance(url, str) or not url.lower().startswith(("rtsp://", "rtsps://")):
+        return url
+    parts = urllib.parse.urlsplit(url)
+    if not parts.path.endswith("/stream1"):
+        return url
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path[:-len("stream1")] + "stream2"))
+
+
 def build_auth_packet(access_code: str) -> bytes:
     """The 80-byte login packet the camera expects right after the TLS handshake."""
     return (struct.pack("<IIII", *AUTH_MAGIC)
@@ -81,6 +93,9 @@ class _SharedReader:
         self._frame = None          # latest JPEG bytes
         self._frame_ts = 0.0        # wall-clock time it arrived
         self._seq = 0               # increments with every frame
+        self._still = None          # the last picture, kept after the reader closes (Remote printers: served while idle)
+        self._still_ts = 0.0
+        self.prefer_sub_stream = False   # Remote printer: read the camera's small stream where it has one (next session)
         self.connections_opened = 0  # diagnostics / tests
         self.connected = False
         self.last_error = None       # plain-language reason the camera has no picture (never holds credentials)
@@ -88,15 +103,24 @@ class _SharedReader:
     # ---- demand ---------------------------------------------------------
 
     def touch(self):
-        """Register demand for frames; start the reader thread if it isn't running."""
+        """Register demand for frames; start the reader thread if it isn't running. Returns the demand's time stamp
+        (for release())."""
         with self._lock:
-            self._last_demand = time.monotonic()
+            self._last_demand = now = time.monotonic()
             if self._stopped:
-                return
+                return now
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._run, name=f"camera-{self.label}", daemon=True)
                 self._thread.start()
+            return now
+
+    def release(self, since):
+        """Withdraw the demand registered at `since` (a touch() stamp) unless somebody asked after it or is watching:
+        the reader then closes within about a second instead of after idle_timeout. One picture, then quiet."""
+        with self._lock:
+            if self._viewers == 0 and self._last_demand <= since:
+                self._last_demand = time.monotonic() - self.idle_timeout - 1.0
 
     def add_viewer(self):
         """A long-lived consumer (MJPEG stream) is attached; counts as demand."""
@@ -157,6 +181,38 @@ class _SharedReader:
                 return None
             await asyncio.sleep(0.05)
 
+    async def aget_frame_once(self, timeout=8.0):
+        """One fresh picture, then the camera closes again at once (unless somebody else is using it)."""
+        got = self.fresh_frame()
+        if got:
+            return got
+        since = self.touch()
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                got = self.fresh_frame()
+                if got or time.monotonic() >= deadline:
+                    return got
+                await asyncio.sleep(0.05)
+        finally:
+            self.release(since)
+
+    def kept_still(self):
+        """(jpeg, ts) of the last picture ever taken (it outlives the reader), or None."""
+        with self._lock:
+            return (self._still, self._still_ts) if self._still is not None else None
+
+    async def astill(self, max_age, timeout=8.0):
+        """A picture at most `max_age` seconds old. The camera is opened only when the kept one is older, and closed
+        again right after (aget_frame_once). An open camera (a live viewer, the spaghetti watch) is used as it is."""
+        got = self.fresh_frame()
+        if got:
+            return got
+        kept = self.kept_still()
+        if kept and time.time() - kept[1] <= max_age:
+            return kept
+        return await self.aget_frame_once(timeout) or None
+
     # ---- reader thread --------------------------------------------------
 
     def _run(self):
@@ -200,6 +256,7 @@ class _SharedReader:
     def _store_frame(self, jpeg: bytes):
         with self._lock:
             self._frame, self._frame_ts = jpeg, time.time()
+            self._still, self._still_ts = self._frame, self._frame_ts
             self._seq += 1
         self.last_error = None
 
@@ -537,7 +594,7 @@ class RtspCameraStream(_SharedReader):
             self._kill(proc)
 
     def _cmd(self, exe):
-        return _ffmpeg_cmd(exe, self._url)
+        return _ffmpeg_cmd(exe, sub_stream_url(self._url) if self.prefer_sub_stream else self._url)
 
     @staticmethod
     def _kill(proc):

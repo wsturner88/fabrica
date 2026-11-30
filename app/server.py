@@ -168,7 +168,61 @@ def _camera_fields(prn) -> dict:
     src = {"camera_source": "address"} if cam and getattr(prn, "_override_url", None) else {}
     rec = STORE.get(prn.name) if cam else None
     area = fleet_store.record_detect_area(rec) if rec else None       # where the spaghetti detector looks (only when set)
-    return {"camera": cam, **src, **({"camera_orientation": info} if info else {}), **({"detect_area": area} if area else {})}
+    link = {"camera_link": fleet_store.record_camera_link(rec)} if cam else {}
+    return {"camera": cam, **src, **link, **({"camera_orientation": info} if info else {}), **({"detect_area": area} if area else {})}
+
+
+# ---- camera budget (owner decision 2026-11-30): a printer's camera link is Local (default: pictures as before) or Remote
+# (reached over a slow / metered link, e.g. a VPN to another site). Remote: idle = one picture every camera.remote_idle_min
+# minutes, the camera's small stream; any printer that is OFF is not read at all (no picture, no live view).
+CAMERA_OFF_MSG = "Printer is off - camera stopped"
+
+
+def _camera_remote(prn) -> bool:
+    return fleet_store.record_camera_link(STORE.get(prn.name)) == "remote"
+
+
+def _camera_state(prn) -> str:
+    """"off" (not reachable), "active" (a job is running, paused or starting) or "idle". From the cached snapshot: no traffic."""
+    try:
+        s = prn.snapshot()
+    except Exception:
+        return "off"
+    if not s.get("connected", True) and not s.get("reconnecting"):
+        return "off"
+    if s.get("state") in controls.BUSY_STATES or s.get("start_pending"):
+        return "active"
+    return "idle"
+
+
+def _remote_idle_seconds() -> float:
+    try:
+        return max(60.0, float(SETTINGS.get("camera.remote_idle_min")) * 60.0)
+    except Exception:
+        return 600.0
+
+
+def _camera_prepared(prn):
+    """The printer's shared camera with the stream choice for its link set (takes effect on the camera's next session)."""
+    cam = prn.camera()
+    want = _camera_remote(prn)
+    if getattr(cam, "prefer_sub_stream", want) != want:
+        cam.prefer_sub_stream = want
+    return cam
+
+
+async def _camera_picture(prn, fresh=False):
+    """(jpeg, ts) | None | "off", following the camera budget above. `fresh` = a person or agent asked for a picture now
+    (the printer screen, the watch-area editor, the MCP tool): still one picture and close again on a Remote printer."""
+    state = _camera_state(prn)
+    if state == "off":
+        return "off"
+    cam = _camera_prepared(prn)
+    if state == "idle" and _camera_remote(prn):
+        if fresh:
+            return await cam.aget_frame_once(CAMERA_WAIT_SECONDS)
+        return await cam.astill(_remote_idle_seconds(), CAMERA_WAIT_SECONDS)
+    return await cam.aget_frame(CAMERA_WAIT_SECONDS)
 
 
 # ------------------------------------------------------------- printer profiles + temperature cards
@@ -509,7 +563,7 @@ def _detection_has_camera(name):
 def _detection_frame(name):
     """(jpeg, timestamp) | None from the printer's SHARED camera reader - no second camera connection."""
     prn = PRINTERS.get((name or "").lower())
-    return prn.camera().get_frame(8.0) if prn is not None and _has_camera(prn) else None
+    return _camera_prepared(prn).get_frame(8.0) if prn is not None and _has_camera(prn) else None
 
 
 def _detection_alert(printer, level, score, jpeg):
@@ -2168,7 +2222,9 @@ async def get_camera_snapshot(printer: str):
     prn = _pick(printer)
     if not _has_camera(prn):
         raise ValueError(f"{prn.name} has no camera available through this server.")
-    got = await prn.camera().aget_frame(CAMERA_WAIT_SECONDS)
+    got = await _camera_picture(prn, fresh=True)
+    if got == "off":
+        raise ValueError(f"{prn.name}: {CAMERA_OFF_MSG}.")
     if got is None:
         why = getattr(prn.camera(), "last_error", None)
         raise ValueError(f"No camera frame from {prn.name} within {CAMERA_WAIT_SECONDS:.0f} s — "
@@ -4575,12 +4631,15 @@ async def _api_snapshot(request: Request):
     prn, err = _camera_or_error(request.path_params["name"])
     if err:
         return err
-    got = await prn.camera().aget_frame(CAMERA_WAIT_SECONDS)
+    got = await _camera_picture(prn, fresh=request.query_params.get("fresh") == "1")
+    if got == "off":
+        return JSONResponse({"error": CAMERA_OFF_MSG, "off": True}, status_code=503, headers={"Cache-Control": "no-store"})
     if got is None:
         why = getattr(prn.camera(), "last_error", None)
         return JSONResponse({"error": why or "camera unavailable — no frame received"}, status_code=503,
                             headers={"Cache-Control": "no-store"})
-    return Response(got[0], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    return Response(got[0], media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Picture-Time": str(int(got[1] or 0))})     # when the picture was taken (epoch s)
 
 
 @mcp.custom_route("/api/printer/{name}/stream", methods=["GET"])
@@ -4589,7 +4648,9 @@ async def _api_stream(request: Request):
     prn, err = _camera_or_error(request.path_params["name"])
     if err:
         return err
-    cam = prn.camera()
+    if _camera_state(prn) == "off":
+        return JSONResponse({"error": CAMERA_OFF_MSG, "off": True}, status_code=503, headers={"Cache-Control": "no-store"})
+    cam = _camera_prepared(prn)
 
     async def frames():
         cam.add_viewer()          # a connected viewer counts as demand
